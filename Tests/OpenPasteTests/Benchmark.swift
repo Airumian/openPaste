@@ -15,11 +15,12 @@ final class Benchmark: XCTestCase {
     private func measureHistory(count: Int) throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bench-\(UUID())")
         defer { try? FileManager.default.removeItem(at: dir) }
+        let insertions = 31
         let log = String(repeating: "worker: Request failed\n", count: 220_000)
         let formatting = Data(("{\\rtf1 " + String(repeating: "x", count: 2_000) + "}").utf8)
         do {
-            let store = ClipStore(dir: dir, limit: count)
-            for i in 0..<(count - 5) {
+            let store = ClipStore(dir: dir)
+            for i in 0..<(count - 5 - insertions) {
                 store.add(
                     Clip(
                         kind: .text, text: "item \(i) " + String(repeating: "x", count: 200),
@@ -39,7 +40,7 @@ final class Benchmark: XCTestCase {
                 })
             report(
                 count, "insert+flush",
-                ms: median(31) { i in
+                ms: median(insertions) { i in
                     store.add(Clip(kind: .text, text: "copy \(i)"))
                     store.flush(wait: true)
                 })
@@ -49,11 +50,11 @@ final class Benchmark: XCTestCase {
         report(
             count, "load",
             ms: median(11) { _ in
-                let store = ClipStore(dir: dir, limit: count)
+                let store = ClipStore(dir: dir)
                 XCTAssertEqual(store.clips.count, count)
             })
-        let loaded = ClipStore(dir: dir, limit: count)
-        XCTAssertEqual(loaded.clips.first?.text, "copy 30")
+        let loaded = ClipStore(dir: dir)
+        XCTAssertEqual(loaded.clips.first?.text, "copy \(insertions - 1)")
         report(
             count, "search miss",
             ms: median(31) { _ in

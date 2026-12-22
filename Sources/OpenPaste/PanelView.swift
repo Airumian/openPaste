@@ -13,6 +13,9 @@ struct PanelView: View {
     let onPin: (Clip, Pinboard) -> Void
     let onSettings: () -> Void
     @FocusState private var focus: Field?
+    @State private var orbMagnet = OrbMagnet()
+    @State private var leadingClip: UUID?
+    @State private var tabsWidth: CGFloat = 0
     @State private var boardName = ""
     @State private var dropTarget: UUID?
     @State private var clipTitleDraft = ""
@@ -50,7 +53,11 @@ struct PanelView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: state.isVisible) { _, visible in
-            if !visible { commitBoardName() }
+            if !visible {
+                orbMagnet.track(nil)
+                leadingClip = nil
+                commitBoardName()
+            }
         }
         .onChange(of: focus) { previous, current in
             if previous == .boardName, current != .boardName { commitBoardName() }
@@ -58,101 +65,111 @@ struct PanelView: View {
     }
 
     private var panelContent: some View {
-        let clips = state.visibleClips(store)
+        let request = state.request(store)
+        let pending = !request.query.isEmpty && state.searchResult?.request != request
+        let (clips, displayedQuery) = state.displayedClips(store)
         let selected = state.selectedIDs(in: clips)
         return VStack(spacing: 12) {
             HStack(spacing: 10) {
-                // Mirrors the "⋯" button so the header group stays centered.
-                Color.clear.frame(width: 34, height: 34)
-                ZStack {
-                    if searchMode {
-                        // Search mode, as in Paste: a wide field dead-center, tabs shrink to icons on its right.
-                        HStack(spacing: 0) {
-                            Color.clear.frame(maxWidth: .infinity)
-                            Color.clear.frame(width: Self.searchFieldWidth + 24)
-                            ScrollView(.horizontal) { compactTabs }
-                                .scrollIndicators(.hidden)
-                                .frame(maxWidth: .infinity)
+                if state.suggestionsEnabled {
+                    AmberOrb(magnet: orbMagnet, selected: state.suggesting, busy: state.preparingSuggestions) {
+                        commitBoardName()
+                        if !state.suggesting && !AXIsProcessTrusted() {
+                            Paster.openAccessSettings()
+                            return
                         }
-                    } else {
-                        // Fits: one centered group, nothing scrolls. Too many pinboards: search and "+" stay pinned
-                        // to the edges and only the tabs between them scroll.
-                        ViewThatFits(in: .horizontal) {
-                            headerRow(scrolling: false) { tabsRow }
-                            headerRow(scrolling: true) {
-                                ScrollViewReader { proxy in
-                                    ScrollView(.horizontal) { tabsRow.padding(.horizontal, 4) }
-                                        .scrollIndicators(.hidden)
-                                        .onChange(of: state.board) { _, board in
-                                            withAnimation(reduceMotion ? nil : .default) {
-                                                proxy.scrollTo(
-                                                    board?.uuidString ?? "history", anchor: .center)
-                                            }
-                                        }
-                                        .onChange(of: state.boardEditor) { _, editor in
-                                            if editor == .new {
-                                                withAnimation(reduceMotion ? nil : .default) {
-                                                    proxy.scrollTo("new", anchor: .trailing)
-                                                }
-                                            }
-                                        }
-                                }
-                            }
+                        state.toggleSuggestions()
+                        focus = .search
+                    }
+                } else {
+                    // Balance the menu on the right without shifting search and pinboards.
+                    Color.clear.frame(width: 34, height: 34).allowsHitTesting(false)
+                }
+                GeometryReader { geometry in
+                    headerRow(width: geometry.size.width)
+                }
+                if state.suggesting && !CGPreflightScreenCaptureAccess() {
+                    Button("Включить распознавание…") {
+                        state.endSuggestions()
+                        if !CGRequestScreenCaptureAccess(),
+                            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                            NSWorkspace.shared.open(url)
                         }
                     }
+                    .controlSize(.small)
+                    .help("Разрешить распознавание текста на снимке окна. Снимок не сохраняется.")
                 }
-                .frame(maxWidth: .infinity)  // fills the row, so "⋯" sits at the right edge
-                // One persistent field over both layouts: typing right after opening lands in it,
-                // and switching layouts never loses the caret.
-                .overlay { searchField }
                 moreMenu
             }
             .padding(.horizontal, 13)
             .frame(height: 36)
 
-            if clips.isEmpty {
-                Text(
-                    !state.query.isEmpty
-                        ? "Ничего не найдено"
-                        : state.board == nil ? "История пуста" : "Пинборд пуст"
-                )
-                .font(.system(size: 22))  // large and quiet, as in Paste
-                .foregroundStyle(.tertiary)
-                .frame(maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 24) {
-                            ForEach(Array(clips.enumerated()), id: \.element.id) { i, clip in
-                                card(clip, index: i, selected: selected.contains(clip.id))
-                                    .transition(CardRemoval())
+            ZStack {
+                if state.preparingSuggestions {
+                    ProgressView("Подбираю карточки…").controlSize(.small).frame(maxHeight: .infinity)
+                } else if state.suggesting && clips.isEmpty {
+                    Text(state.suggestionMessage ?? "Для этого окна нет подходящих карточек")
+                        .foregroundStyle(.secondary).frame(maxHeight: .infinity)
+                } else if clips.isEmpty {
+                    Text(
+                        !displayedQuery.isEmpty
+                            ? (state.searchFailed ? "Не удалось выполнить поиск" : "Ничего не найдено")
+                            : state.board == nil ? "История пуста" : "Пинборд пуст"
+                    )
+                    .font(.system(size: 22))  // large and quiet, as in Paste
+                    .foregroundStyle(.tertiary)
+                    .frame(maxHeight: .infinity)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 24) {
+                                ForEach(ClipSlots(rows: clips)) { slot in
+                                    ClipSlotView(store: store, rows: clips, index: slot.index) { clip, image, size in
+                                        card(clip, index: slot.index, selected: selected.contains(slot.id),
+                                             image: image, size: size)
+                                    }
+                                    .id(slot.id)
+                                    .transition(CardTransition())
+                                }
+                            }
+                            .scrollTargetLayout()
+                            .padding(.horizontal, 24)
+                            .id(Self.stripStart)  // scrolling to the whole strip keeps its leading padding
+                        }
+                        .scrollPosition(id: $leadingClip)
+                        .allowsHitTesting(!pending)
+                        .scrollIndicators(.never)
+                        .onChange(of: displayedQuery) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        }
+                        .onChange(of: state.cursor) { _, id in
+                            guard let id, clips.contains(where: { $0.id == id }) else { return }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                proxy.scrollTo(id, anchor: .center)
                             }
                         }
-                        .padding(.horizontal, 24)
-                        .id(Self.stripStart)  // scrolling to the whole strip keeps its leading padding
-                    }
-                    .scrollIndicators(.never)
-                    .onChange(of: state.cursor) { _, id in
-                        guard let id, clips.contains(where: { $0.id == id }) else { return }
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                            proxy.scrollTo(id, anchor: .center)
+                        .onChange(of: state.shownAt) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
                         }
-                    }
-                    .onChange(of: state.shownAt) { _, _ in
-                        proxy.scrollTo(Self.stripStart, anchor: .leading)
-                    }
-                    .onChange(of: state.tabbedToCards) { _, onCards in
-                        if onCards { proxy.scrollTo(Self.stripStart, anchor: .leading) }
-                    }
-                    .onChange(of: state.board) { _, _ in
-                        proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        .onChange(of: state.tabbedToCards) { _, onCards in
+                            if onCards { proxy.scrollTo(Self.stripStart, anchor: .leading) }
+                        }
+                        .onChange(of: state.board) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        }
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: displayedQuery)
         }
+        .task(id: state.suggestionRequest) { [token = state.suggestionRequest] in
+            if let token { await state.suggest(token, store: store) }
+        }
+        .task(id: request) { await state.updateSearch(request, store: store) }
         .padding(.top, 12).padding(.bottom, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .modifier(OrbTracking(magnet: state.suggestionsEnabled && !reduceMotion ? orbMagnet : nil))
         .onChange(of: state.shownAt) { _, _ in focus = .search }
         .onChange(of: state.searchFocusRequest) { _, _ in focus = .search }
         .onChange(of: state.tabbedToCards) { _, onCards in focus = onCards ? nil : .search }
@@ -165,21 +182,19 @@ struct PanelView: View {
         }
     }
 
-    private func card(_ clip: Clip, index i: Int, selected: Bool) -> some View {
+    private func card(_ clip: Clip, index i: Int, selected: Bool, image: NSImage?, size: CGSize?) -> some View {
         CardView(
             clip: clip, index: i + 1,
             selected: state.deletionSelection.map { $0 == clip.id }
                 ?? selected,
             now: state.shownAt,
-            thumbnail: [.image, .file].contains(clip.kind) ? store.thumbnail(clip) : nil,
-            imageSize: store.imageSize(clip),
+            thumbnail: image, imageSize: size,
             titleDraft: state.renamingClip == clip.id ? $clipTitleDraft : nil,
             onCommitTitle: {
                 store.rename(clip, to: clipTitleDraft)
                 state.renamingClip = nil
             }
         )
-        .id(clip.id)
         // Single click selects at once; a sequential double-tap gesture would delay it by the double-click interval.
         .onTapGesture { state.select(clip.id) }
         .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste(clip) })
@@ -232,7 +247,7 @@ struct PanelView: View {
         }
     }
 
-    private func boardTab(_ board: Pinboard, index i: Int, compact: Bool = false) -> some View {
+    private func boardTab(_ board: Pinboard, index i: Int) -> some View {
         let targeted = Binding(
             get: { dropTarget == board.id },
             set: { on in
@@ -240,8 +255,7 @@ struct PanelView: View {
             })
         return tab(
             board.id, title: board.name,
-            icon: Circle().fill(Self.color(of: board)).frame(width: 12, height: 12),
-            compact: compact
+            icon: Circle().fill(Self.color(of: board)).frame(width: 12, height: 12)
         )
         .simultaneousGesture(TapGesture(count: 2).onEnded { startRename(board) })
         .overlay(
@@ -379,13 +393,50 @@ struct PanelView: View {
         }
     }
 
-    /// Dividers appear only in the scrolling layout, where they mark where the tabs scroll under.
-    private func headerRow(scrolling: Bool, @ViewBuilder tabs: () -> some View) -> some View {
-        HStack(spacing: 10) {
-            magnifierButton
-            if scrolling { Divider().frame(height: 20) }
-            tabs()
-            if scrolling { Divider().frame(height: 20) }
+    // Keep the search control and every tab in the same row throughout the transition.
+    // In search mode the empty leading space balances the scroll area on the right.
+    private func headerRow(width: CGFloat) -> some View {
+        let fieldWidth = min(Self.searchFieldWidth, max(34, width - 104))
+        let side = (width - fieldWidth) / 2
+        let scrolling = !searchMode && tabsWidth + 88 > width
+        let gap: CGFloat = scrolling ? 21 : 10
+        let available = max(0, width - 68 - 2 * gap)
+        let viewport = searchMode ? max(0, side - 12) : min(tabsWidth, available)
+        // Include the history button, 4 pt gaps and both scroll insets.
+        let compactWidth = 8 + Self.tabDiameter
+            + (Self.tabDiameter + 4) * CGFloat(store.pinboards.count)
+        return HStack(spacing: 0) {
+            searchField(width: searchMode ? fieldWidth : 34)
+                .padding(.leading, searchMode ? side : 0)
+            Divider()
+                .frame(width: searchMode ? 12 : gap, height: 20)
+                .opacity(scrolling ? 1 : 0)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    tabsRow
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                            if !searchMode { tabsWidth = width }
+                        }
+                        .padding(.horizontal, scrolling || searchMode ? 4 : 0)
+                        .frame(height: 36)
+                }
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(width: viewport)
+                .onChange(of: state.board) { _, board in
+                    withAnimation(tabAnimation) {
+                        proxy.scrollTo(board?.uuidString ?? "history", anchor: .center)
+                    }
+                }
+                .onChange(of: state.boardEditor) { _, editor in
+                    if editor == .new {
+                        withAnimation(tabAnimation) { proxy.scrollTo("new", anchor: .trailing) }
+                    }
+                }
+            }
+            Divider()
+                .frame(width: searchMode ? 0 : gap, height: 20)
+                .opacity(scrolling ? 1 : 0)
             Button(action: startNewBoard) {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .medium))
@@ -395,12 +446,20 @@ struct PanelView: View {
             .buttonStyle(HoverIconStyle())
             .help("Новый пинборд")
             .accessibilityLabel("Новый пинборд")
+            .disabled(searchMode)
+            .accessibilityHidden(searchMode)
+            .scaleEffect(searchMode ? 0.6 : 1)
+            .opacity(searchMode ? 0 : 1)
+            .frame(width: searchMode ? 0 : 34)
+            .offset(x: searchMode ? -max(0, viewport - compactWidth) : 0)
         }
+        .frame(width: width, height: 36)
+        .animation(tabAnimation, value: searchMode)
     }
 
     private var tabsRow: some View {
         GlassGroup {
-            HStack(spacing: 10) {
+            HStack(spacing: searchMode ? 4 : 10) {
                 tab(nil, title: "Буфер обмена", icon: Image(systemName: "clock.arrow.circlepath"))
                     .id("history")
                 ForEach(Array(store.pinboards.enumerated()), id: \.element.id) { i, board in
@@ -462,6 +521,7 @@ struct PanelView: View {
     }
 
     private var tabAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.3) }
+    private static let tabDiameter: CGFloat = 32
     private static let tabTitleFont = Font.system(size: 13)
     private static let pinboardDropType = UTType(
         exportedAs: "dev.openpaste.pinboard-order", conformingTo: .data)
@@ -476,6 +536,7 @@ struct PanelView: View {
                 Button("Повторить сохранение истории") { store.flush() }
                 Divider()
             }
+            Button("Разрешения OpenPaste…", action: Paster.openAccessSettings)
             Button("Настройки…", action: onSettings).keyboardShortcut(",")
             Divider()
             Button("Завершить OpenPaste") { NSApp.terminate(nil) }.keyboardShortcut("q")
@@ -496,74 +557,68 @@ struct PanelView: View {
         .accessibilityLabel("Ещё")
     }
 
-    private var magnifierButton: some View {
-        Button {
-            commitBoardName()
-            state.searchExpanded = true
-            focus = .search
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 16, weight: .medium))
-                .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HoverIconStyle())
-        .help("Поиск")
-        .accessibilityLabel("Поиск")
-    }
-
-    /// Collapsed to an invisible 1 pt sliver outside search mode; it still holds keyboard focus,
-    /// so the first typed letter already searches and switches the header into search mode.
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+    // The field keeps focus even when only the magnifier is visible, so typing opens search.
+    private func searchField(width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            Button {
+                commitBoardName()
+                state.searchExpanded = true
+                focus = .search
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(searchMode ? Color(nsColor: .secondaryLabelColor) : Color.primary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(HoverIconStyle(showsHover: !searchMode))
+            .help("Поиск")
+            .accessibilityLabel("Поиск")
             TextField("Поиск", text: $state.query)
                 .textFieldStyle(.plain)
                 .focused($focus, equals: .search)
+                .frame(width: max(1, width - 46))
+                .opacity(searchMode ? 1 : 0)
+                .allowsHitTesting(searchMode)
         }
-        .padding(.horizontal, 12)
-        .frame(width: searchMode ? Self.searchFieldWidth : 1, height: 32)
-        .clipped()
-        .background(Capsule().fill(.quaternary))
-        .overlay(
-            Capsule().strokeBorder(
-                Color.accentColor.opacity(focus == .search ? 0.9 : 0), lineWidth: 2)
-        )
-        .opacity(searchMode ? 1 : 0)
-        .allowsHitTesting(searchMode)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: searchMode)
-    }
-
-    /// Tabs reduced to their icons while searching: the clock for history, color dots for pinboards.
-    private var compactTabs: some View {
-        GlassGroup {
-            HStack(spacing: 4) {
-                tab(
-                    nil, title: "Буфер обмена", icon: Image(systemName: "clock.arrow.circlepath"),
-                    compact: true)
-                ForEach(Array(store.pinboards.enumerated()), id: \.element.id) { i, board in
-                    boardTab(board, index: i, compact: true)
+        .frame(width: width, height: searchMode ? 32 : 34, alignment: .leading)
+        .background(Capsule().fill(.quaternary).opacity(searchMode ? 1 : 0))
+        .background {
+            if searchMode {
+                CommitOnOutsideClick(waitForRelease: state.query.isEmpty) {
+                    if focus == .search { focus = nil }
+                    state.collapseEmptySearch()
                 }
             }
-            .padding(.horizontal, 4)
         }
+        .overlay {
+            Capsule().strokeBorder(
+                Color.accentColor.opacity(searchMode && focus == .search ? 0.9 : 0), lineWidth: 2)
+                .allowsHitTesting(false)
+        }
+        .clipShape(Capsule())
     }
 
-    private func tab(_ id: UUID?, title: String, icon: some View, compact: Bool = false)
+    private func tab(_ id: UUID?, title: String, icon: some View)
         -> some View
     {
-        let selected = state.board == id
+        let compact = searchMode
+        let selected = !state.suggesting && state.board == id
         return Button {
             commitBoardName()
             onSwitchBoard(id)
         } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: compact ? 0 : 7) {
                 icon
-                if !compact {
-                    Text(title).font(Self.tabTitleFont)
-                }
+                Text(title)
+                    .font(Self.tabTitleFont)
+                    .fixedSize()
+                    .opacity(compact ? 0 : 1)
+                    .frame(width: compact ? 0 : nil, alignment: .leading)
+                    .clipped()
             }
-            .padding(.horizontal, compact ? 9 : 14).padding(.vertical, 8)
+            .padding(.horizontal, compact ? 0 : 14)
+            .frame(width: compact ? Self.tabDiameter : nil, height: Self.tabDiameter)
             .contentShape(Capsule())
             .background(Capsule().fill(Color.primary.opacity(selected ? 0.10 : 0)))
             .animation(nil, value: state.board)
@@ -587,15 +642,67 @@ struct PanelView: View {
     }
 }
 
+// Keep the full scroll extent and stable identity without rebuilding an enumerated array per keypress.
+private struct ClipSlots: RandomAccessCollection {
+    struct Element: Identifiable {
+        let index: Int
+        let id: UUID
+    }
+    let rows: [Clip]
+    var startIndex: Int { rows.startIndex }
+    var endIndex: Int { rows.endIndex }
+    subscript(index: Int) -> Element { Element(index: index, id: rows[index].id) }
+}
+
+private struct ClipSlotView<Content: View>: View {
+    let store: ClipStore
+    let rows: [Clip]
+    let index: Int
+    let content: (Clip, NSImage?, CGSize?) -> Content
+    @State private var media: (NSImage?, CGSize?) = (nil, nil)
+    @State private var loaded: Clip?
+    @State private var failed = false
+
+    var body: some View {
+        let row = rows[index]
+        ZStack {
+            if let clip = row.isDeferred ? loaded : row, clip.id == row.id {
+                content(clip, media.0, media.1)
+            } else {
+                RoundedRectangle(cornerRadius: 18).fill(.quaternary)
+                    .overlay { if failed { Text("Не удалось загрузить") } }
+            }
+        }
+        .frame(width: 232, height: 232)
+        .task(id: row.isDeferred ? row.id : nil) {
+            failed = false
+            do {
+                let clip = row.isDeferred ? try await store.page(at: index, in: rows) : row
+                guard !Task.isCancelled else { return }
+                loaded = clip
+                if clip.kind == .image || clip.kind == .file {
+                    let result = await store.cardMedia(clip)
+                    if !Task.isCancelled { media = result }
+                }
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
+        .onDisappear { loaded = nil; media = (nil, nil) }
+    }
+}
+
 extension EnvironmentValues {
     @Entry fileprivate var cardIsRemoving = false
 }
 
-private struct CardRemoval: Transition {
+private struct CardTransition: Transition {
     func body(content: Content, phase: TransitionPhase) -> some View {
         content
             .environment(\.cardIsRemoving, phase == .didDisappear)
-            .opacity(phase == .didDisappear ? 0 : 1)
+            .opacity(phase == .identity ? 1 : 0)
+            .offset(y: phase == .willAppear ? 5 : 0)
+            .scaleEffect(phase == .willAppear ? 0.98 : 1)
     }
 }
 
@@ -708,10 +815,7 @@ struct CardView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         case .link:
-            Image(systemName: "safari").font(.system(size: 34, weight: .light)).foregroundStyle(
-                .tertiary
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            LinkCardPreview(text: clip.text ?? "")
         case .text:
             GeometryReader { area in
                 Text(String((clip.text ?? "").prefix(600)))

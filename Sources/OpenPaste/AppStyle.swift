@@ -62,14 +62,22 @@ enum AppStyle {
 enum Format {
     /// Russian plural: 1 символ, 2 символа, 5 символов, 11 символов, 21 символ.
     static func characters(_ n: Int) -> String {
+        count(n, "символ", "символа", "символов")
+    }
+
+    static func items(_ n: Int) -> String {
+        count(n, "элемент", "элемента", "элементов")
+    }
+
+    private static func count(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
         let mod10 = n % 10
         let mod100 = n % 100
         let word =
             mod10 == 1 && mod100 != 11
-            ? "символ"
+            ? one
             : (2...4).contains(mod10) && !(12...14).contains(mod100)
-                ? "символа"
-                : "символов"
+                ? few
+                : many
         return "\(n.formatted()) \(word)"
     }
 

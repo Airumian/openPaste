@@ -2,7 +2,8 @@
 # Builds OpenPaste.app (an .app bundle is required for the menu bar agent and the Accessibility permission).
 set -e
 cd "$(dirname "$0")"
-swift build -c release
+# Keep the deployment target separate from the SDK used for native macOS controls.
+swift build -c release -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$(xcrun --sdk macosx --show-sdk-version)"
 APP=OpenPaste.app
 VERSION=${VERSION#v}  # tag "v1.2.0" -> "1.2.0"
 rm -rf "$APP"

@@ -201,10 +201,9 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertNil(store.undoDelete())
     }
 
-    private func makeStore(limit: Int = 500) -> ClipStore {
+    private func makeStore() -> ClipStore {
         ClipStore(
-            dir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
-            limit: limit)
+            dir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     }
 
     func testDuplicateMovesToFront() {
@@ -220,6 +219,32 @@ final class ClipStoreTests: XCTestCase {
         let pb = NSPasteboard(name: .init("openpaste-test-\(UUID())"))
         addTeardownBlock { pb.releaseGlobally() }
         return pb
+    }
+
+    func testPasteModeDefaultsAndPersistence() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(PasteMode.current(in: defaults), .activeApplication)
+        XCTAssertFalse(defaults.bool(forKey: PasteMode.plainTextKey))
+        defaults.set(PasteMode.clipboard.rawValue, forKey: PasteMode.preference)
+        XCTAssertEqual(PasteMode.current(in: defaults), .clipboard)
+    }
+
+    func testPlainPasteKeepsOriginalFormattingInHistory() throws {
+        let store = makeStore()
+        let pb = makePasteboard()
+        let rtf = Data("{\\rtf1 \\b bold}".utf8)
+        store.add(Clip(kind: .text, text: "next"))
+        store.add(Clip(kind: .text, text: "bold", richText: rtf))
+        store.copy(store.clips[0], to: pb, plainText: true)
+        XCTAssertEqual(pb.string(forType: .string), "bold")
+        XCTAssertNil(pb.data(forType: .rtf))
+        XCTAssertTrue(store.copy(store.clips, to: pb, plainText: true))
+        XCTAssertEqual(pb.string(forType: .string), "bold\nnext")
+        XCTAssertNil(pb.data(forType: .rtf))
+        store.copy(store.clips[0], to: pb)
+        XCTAssertEqual(pb.data(forType: .rtf), rtf)
     }
 
     func testCopySelectedTextClipsTogetherInPanelOrder() throws {
@@ -312,11 +337,24 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertEqual(pb.data(forType: .png), png)
     }
 
-    func testLimitAndPersistence() {
-        let s = makeStore(limit: 2)
-        ["1", "2", "3"].forEach { s.add(Clip(kind: .text, text: $0)) }
-        XCTAssertEqual(s.clips.map(\.text), ["3", "2"])
-        XCTAssertEqual(reload(s).clips.map(\.text), ["3", "2"])
+    func testHistoryCanGrowPast500AcrossRestarts() {
+        let store = makeStore()
+        defer { try? FileManager.default.removeItem(at: store.dir) }
+        let now = Date()
+        store.add(Clip(kind: .text, text: "oldest", date: now.addingTimeInterval(-2 * 86_400)))
+        for i in 1...500 { store.add(Clip(kind: .text, text: "item \(i)", date: now)) }
+        let reopened = reload(store)
+        XCTAssertEqual(reopened.clips.count, 501)
+        reopened.add(Clip(kind: .text, text: "another", date: now))
+        reopened.prune(olderThanDays: nil, now: now)
+        let saved = reload(reopened)
+        XCTAssertEqual(saved.clips.count, 502)
+        XCTAssertEqual(saved.clips.last.flatMap(saved.fullText), "oldest")
+
+        saved.prune(olderThanDays: 1, now: now)
+        let pruned = reload(saved)
+        XCTAssertEqual(pruned.clips.count, 501)
+        XCTAssertTrue(pruned.filtered("oldest").isEmpty)
     }
 
     func testFilter() {
@@ -328,13 +366,13 @@ final class ClipStoreTests: XCTestCase {
     }
 
     func testPinboards() {
-        let s = makeStore(limit: 1)
+        let s = makeStore()
         s.add(Clip(kind: .text, text: "keep"))
         let board = s.addPinboard(name: "Работа")
         s.pin(s.clips[0], to: board)
-        s.add(Clip(kind: .text, text: "newer"))  // pushes "keep" out of history (limit 1), pin survives
+        s.add(Clip(kind: .text, text: "newer"))
 
-        XCTAssertEqual(s.filtered("").map(\.text), ["newer"])
+        XCTAssertEqual(s.filtered("").map(\.text), ["newer", "keep"])
         XCTAssertEqual(s.filtered("", board: board.id).map(\.text), ["keep"])
 
         s.clear()
@@ -427,6 +465,54 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertEqual(Clip(kind: .text, text: "/a/b").files, [], "only file clips expose files")
     }
 
+    func testRetentionRequiresApprovalBeforeSavingOrPruning() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeStore()
+        let now = Date()
+        let old = now.addingTimeInterval(-2 * 86_400)
+        let board = store.addPinboard(name: "Pinned")
+        store.add(Clip(kind: .text, text: "pin", date: old, pinboardID: board.id))
+        store.add(Clip(kind: .text, text: "boundary", date: now.addingTimeInterval(-86_400)))
+        let count = ClipDatabase.pageSize + 1
+        for i in 0..<count {
+            store.add(Clip(kind: .text, text: "old \(i)", date: old))
+        }
+        store.flush(wait: true)
+        let reopened = ClipStore(dir: store.dir)
+        defaults.set(2, forKey: ClipStore.retentionKey)
+        let change = try XCTUnwrap(reopened.changeRetention(to: 0, now: now, defaults: defaults))
+        XCTAssertEqual(change.expiredIDs.count, count)
+        XCTAssertEqual(defaults.integer(forKey: ClipStore.retentionKey), 2)
+        XCTAssertEqual(reopened.clips.count, count + 2)
+
+        XCTAssertNil(reopened.changeRetention(to: 0, confirmed: change, now: now, defaults: defaults))
+        XCTAssertEqual(defaults.integer(forKey: ClipStore.retentionKey), 0)
+        XCTAssertEqual(reload(reopened).clips.map(\.text), ["boundary", "pin"])
+    }
+
+    func testRetentionRechecksWhileAlertIsOpenAndSkipsEmptyConfirmation() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = makeStore()
+        let now = Date()
+        store.add(Clip(kind: .text, text: "old", date: now.addingTimeInterval(-90_000)))
+        store.add(Clip(kind: .text, text: "recent", date: now.addingTimeInterval(-86_399)))
+        XCTAssertNil(store.changeRetention(to: 1, now: now, defaults: defaults))
+        XCTAssertEqual(defaults.integer(forKey: ClipStore.retentionKey), 1)
+        let change = try XCTUnwrap(store.changeRetention(to: 0, now: now, defaults: defaults))
+        XCTAssertEqual(change.expiredIDs.count, 1)
+        let revised = try XCTUnwrap(store.changeRetention(
+            to: 0, confirmed: change, now: now.addingTimeInterval(2), defaults: defaults))
+        XCTAssertEqual(revised.expiredIDs.count, 2)
+        XCTAssertEqual(store.clips.count, 2)
+        XCTAssertEqual(defaults.integer(forKey: ClipStore.retentionKey), 1)
+        XCTAssertNil(store.changeRetention(to: 4, now: now, defaults: defaults))
+        XCTAssertEqual(defaults.integer(forKey: ClipStore.retentionKey), 4)
+    }
+
     func testPruneKeepsPinsAndRecentClips() {
         let s = makeStore()
         let now = Date()
@@ -472,6 +558,9 @@ final class ClipStoreTests: XCTestCase {
 
 final class FormatTests: XCTestCase {
     func testCharactersPlural() {
+        XCTAssertEqual(Format.items(972), "972 элемента")
+        XCTAssertEqual(Format.items(11), "11 элементов")
+        XCTAssertEqual(Format.items(21), "21 элемент")
         XCTAssertEqual(Format.characters(1), "1 символ")
         XCTAssertEqual(Format.characters(3), "3 символа")
         XCTAssertEqual(Format.characters(12), "12 символов")
