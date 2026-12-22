@@ -3,7 +3,6 @@ import SwiftUI
 struct HistorySettingsView: View {
     let store: ClipStore
     @AppStorage(ClipStore.retentionKey) private var retention = ClipStore.defaultRetention
-    @AppStorage(LinkPreview.preference) private var linkPreviews = false
     @Environment(\.controlActiveState) private var activeState
     @State private var diskUsage: String?
     @State private var confirmClear = false
@@ -82,18 +81,6 @@ struct HistorySettingsView: View {
                             )
                         }
                 }
-                .padding(.vertical, 10)
-                Divider()
-                Toggle(isOn: $linkPreviews) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Загружать превью ссылок")
-                        Text("При показе карточки OpenPaste обращается к сайту и загружает обложку. Только HTTPS.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
                 .padding(.vertical, 10)
                 Divider()
                 HStack {

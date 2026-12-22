@@ -88,12 +88,11 @@ final class ClipStore {
     var imagesDir: URL { dir.appendingPathComponent("images") }
     var textsDir: URL { dir.appendingPathComponent("texts") }
 
-    init(
-        dir: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[
-            0
-        ]
-        .appendingPathComponent("OpenPaste")
-    ) {
+    static let defaultDirectory = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+    )[0].appendingPathComponent("OpenPaste")
+
+    init(dir: URL = ClipStore.defaultDirectory) {
         self.dir = dir
         database = ClipDatabase(dir: dir)
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
