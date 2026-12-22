@@ -1,57 +1,38 @@
 import Foundation
 import ImageIO
-
-struct LinkMetadata {
-    let title: String?
-    let description: String?
-    let imageURL: URL?
-
-    static func parse(_ html: Data, base: URL) -> LinkMetadata? {
-        // Parse inert HTML. Never run scripts or load resources through the document.
-        let source = String(decoding: html, as: UTF8.self)
-        guard !source.localizedCaseInsensitiveContains("<!ENTITY"),
-            let document = try? XMLDocument(
-                xmlString: source,
-                options: [
-                    .documentTidyHTML, .nodeLoadExternalEntitiesNever,
-                ]),
-            let tags = try? document.nodes(forXPath: "//head/meta") as? [XMLElement]
-        else { return nil }
-
-        var values = [String: String]()
-        for tag in tags {
-            guard
-                let name = (tag.attribute(forName: "property") ?? tag.attribute(forName: "name"))?
-                    .stringValue?.lowercased(),
-                let content = tag.attribute(forName: "content")?.stringValue?.trimmingCharacters(
-                    in: .whitespacesAndNewlines),
-                !content.isEmpty, values[name] == nil
-            else { continue }
-            values[name] = content
-        }
-        let fallback = try? document.nodes(forXPath: "//head/title").first?.stringValue
-        func clean(_ value: String?, limit: Int) -> String? {
-            guard let value else { return nil }
-            let text = value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return text.isEmpty ? nil : String(text.prefix(limit))
-        }
-        let title = clean(values["og:title"] ?? values["twitter:title"] ?? fallback, limit: 200)
-        let description = clean(
-            values["og:description"] ?? values["twitter:description"] ?? values["description"],
-            limit: 400)
-        let image =
-            values["og:image:secure_url"] ?? values["og:image"] ?? values["og:image:url"]
-            ?? values["twitter:image"]
-        let imageURL = image.flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }
-        guard title != nil || description != nil || imageURL != nil else { return nil }
-        return LinkMetadata(title: title, description: description, imageURL: imageURL)
-    }
-}
+import LinkPresentation
+import UniformTypeIdentifiers
 
 struct LinkPreview {
-    static let preference = "loadLinkPreviews"
-    let metadata: LinkMetadata
+    let title: String?
     let image: CGImage?
+
+    init?(_ metadata: LPLinkMetadata) async {
+        let text = metadata.title?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
+        title = text.isEmpty ? nil : String(text.prefix(200))
+        image = await Self.thumbnail(from: metadata.imageProvider)
+        guard title != nil || image != nil else { return nil }
+    }
+
+    private static func thumbnail(from provider: NSItemProvider?) async -> CGImage? {
+        guard let provider, let type = provider.registeredTypeIdentifiers.first(where: {
+            UTType($0)?.conforms(to: .image) == true
+        }) else { return nil }
+        let data: Data? = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        guard !Task.isCancelled, let data, data.count <= 4_000_000,
+            let source = CGImageSourceCreateWithData(data as CFData, nil)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: ClipStore.thumbnailPixels,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
 }
 
 actor LinkPreviewLoader {
@@ -63,19 +44,6 @@ actor LinkPreviewLoader {
     }
 
     private var cache = [URL: Entry]()
-    private let session: URLSession
-
-    init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 10
-        config.httpMaximumConnectionsPerHost = 2
-        session = URLSession(configuration: config)
-    }
 
     func preview(for text: String) async -> LinkPreview? {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -95,25 +63,16 @@ actor LinkPreviewLoader {
     }
 
     private func fetch(_ url: URL) async -> LinkPreview? {
-        guard let (html, finalURL) = try? await download(url, image: false),
-            let metadata = LinkMetadata.parse(html, base: finalURL)
-        else { return nil }
-        var image: CGImage?
-        if let cover = metadata.imageURL,
-            let (data, _) = try? await download(cover, image: true),
-            let source = CGImageSourceCreateWithData(data as CFData, nil)
-        {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: ClipStore.thumbnailPixels,
-            ]
-            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        guard let host = url.host, await Self.publicHost(host), !Task.isCancelled else { return nil }
+        let provider = LPMetadataProvider()
+        provider.timeout = 10
+        let metadata = await withTaskCancellationHandler {
+            try? await provider.startFetchingMetadata(for: url)
+        } onCancel: {
+            provider.cancel()
         }
-        guard image != nil || metadata.title != nil || metadata.description != nil else {
-            return nil
-        }
-        return LinkPreview(metadata: metadata, image: image)
+        guard !Task.isCancelled, let metadata else { return nil }
+        return await LinkPreview(metadata)
     }
 
     static func allowed(_ url: URL) -> Bool {
@@ -131,7 +90,7 @@ actor LinkPreviewLoader {
         }
     }
 
-    // Check resolved addresses as well as hostnames before contacting a page or its CDN.
+    // Check the initial destination. LinkPresentation handles redirects and subresources.
     private static func publicHost(_ host: String) async -> Bool {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -174,67 +133,5 @@ actor LinkPreviewLoader {
             return false
         default: return true
         }
-    }
-
-    private final class RedirectPolicy: NSObject, URLSessionTaskDelegate {
-        func urlSession(
-            _ session: URLSession, task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
-        ) {
-            completionHandler(nil)
-        }
-    }
-
-    private func download(_ initial: URL, image: Bool) async throws -> (Data, URL) {
-        var url = initial
-        for _ in 0...3 {
-            try Task.checkCancellation()
-            guard Self.allowed(url), let host = url.host, await Self.publicHost(host)
-            else { throw URLError(.badURL) }
-            try Task.checkCancellation()
-            let (bytes, response) = try await session.bytes(
-                for: URLRequest(url: url), delegate: RedirectPolicy())
-            defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse else {
-                throw URLError(.badServerResponse)
-            }
-            if (300...399).contains(http.statusCode),
-                let location = http.value(forHTTPHeaderField: "Location"),
-                let next = URL(string: location, relativeTo: url)?.absoluteURL
-            {
-                url = next
-                continue
-            }
-            guard http.statusCode == 200, let mime = response.mimeType,
-                image
-                    ? mime.hasPrefix("image/")
-                    : ["text/html", "application/xhtml+xml"].contains(mime)
-            else { throw URLError(.badServerResponse) }
-            let limit = image ? 4_000_000 : 262_144
-            if image && response.expectedContentLength > limit {
-                throw URLError(.dataLengthExceedsMaximum)
-            }
-            var data = Data()
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count.isMultiple(of: 4096) {
-                    try Task.checkCancellation()
-                    if !image
-                        && data.range(
-                            of: Data("</head>".utf8), in: max(0, data.count - 4102)..<data.count)
-                            != nil
-                    {
-                        break
-                    }
-                }
-                if data.count >= limit {
-                    if image { throw URLError(.dataLengthExceedsMaximum) }
-                    break
-                }
-            }
-            return (data, url)
-        }
-        throw URLError(.httpTooManyRedirects)
     }
 }

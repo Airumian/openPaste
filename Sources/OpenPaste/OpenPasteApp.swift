@@ -16,11 +16,34 @@ struct OpenPasteApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let store = ClipStore()
+    private var instanceLock: InstanceLock?
+    private lazy var store = ClipStore()
     let shortcuts = ShortcutStore()
     lazy var panel = PanelController(store: store, shortcuts: shortcuts)
     private var hotKey: HotKey?
     private var settingsWindow: SettingsWindow?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Older builds don't take the lock. Respect an already running copy of those too.
+        if let id = Bundle.main.bundleIdentifier,
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: {
+                $0.processIdentifier != getpid() && $0.isFinishedLaunching && !$0.isTerminated
+            })
+        {
+            exit(EXIT_SUCCESS)
+        }
+        do {
+            guard let lock = try InstanceLock(directory: ClipStore.defaultDirectory) else {
+                exit(EXIT_SUCCESS)
+            }
+            instanceLock = lock
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.messageText = "Не удалось открыть папку истории OpenPaste."
+            alert.runModal()
+            exit(EXIT_FAILURE)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)  // no Dock icon
