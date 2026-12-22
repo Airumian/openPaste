@@ -3,6 +3,68 @@ import SwiftUI
 
 @Observable
 final class PanelState {
+    let suggestionsEnabled: Bool
+
+    init(suggestionsEnabled: Bool = false) {
+        self.suggestionsEnabled = suggestionsEnabled
+    }
+
+    // Keep only recent IDs in memory. Never log the destination text or screen contents.
+    @ObservationIgnored private var recentPastes: [(app: String, id: UUID)] = []
+    func recordPaste(_ clips: [Clip], into app: String?) {
+        guard suggestionsEnabled, let app else { return }
+        recentPastes.append(contentsOf: clips.suffix(256).map { (app, $0.id) })
+        if recentPastes.count > 256 { recentPastes.removeFirst(recentPastes.count - 256) }
+    }
+
+    var destination: NSRunningApplication?
+    private(set) var suggestionRequest: UUID?
+    private(set) var suggestedIDs: [UUID]?
+    private(set) var suggestionMessage: String?
+    var suggesting: Bool { suggestionRequest != nil }
+    var preparingSuggestions: Bool { suggesting && suggestedIDs == nil && suggestionMessage == nil }
+
+    func endSuggestions() {
+        guard suggesting else { return }
+        suggestionRequest = nil
+        suggestedIDs = nil
+        suggestionMessage = nil
+        select(nil)
+    }
+
+    func toggleSuggestions() {
+        guard suggestionsEnabled else { return }
+        if suggesting { endSuggestions(); return }
+        query = ""
+        searchExpanded = false
+        board = nil
+        select(nil)
+        suggestionRequest = UUID()
+    }
+
+    @MainActor
+    func suggest(_ token: UUID, store: ClipStore,
+                 classify: @MainActor (NSRunningApplication) async throws -> SuggestionContext
+                    = IntelligentSuggestions.context(for:)) async {
+        guard isVisible, token == suggestionRequest, !Task.isCancelled else { return }
+        do {
+            guard let destination else { throw IntelligentSuggestions.Failure.window }
+            var context = try await classify(destination)
+            for event in recentPastes where event.app == context.app {
+                context.pasteCounts[event.id, default: 0] += 1
+            }
+            guard token == suggestionRequest, isVisible else { return }
+            let ids = try await store.suggestions(for: context)
+            guard token == suggestionRequest, isVisible, !Task.isCancelled else { return }
+            suggestedIDs = ids
+            select(visibleClips(store).first?.id)
+        } catch {
+            guard token == suggestionRequest, isVisible, !Task.isCancelled else { return }
+            suggestionMessage = (error as? IntelligentSuggestions.Failure)?.errorDescription
+                ?? "Не удалось подобрать карточки. Попробуй ещё раз."
+        }
+    }
+
     var query = "" {
         didSet {
             guard query != oldValue else { return }
@@ -50,8 +112,13 @@ final class PanelState {
     }
     var shownAt = Date()
     var isVisible = false
-    var board: UUID? { didSet { if board != oldValue { select(nil) } } }  // nil = history
-    var searchExpanded = false { didSet { tabbedToCards = false } }
+    var board: UUID? { didSet { if board != oldValue { endSuggestions(); select(nil) } } }  // nil = history
+    var searchExpanded = false {
+        didSet {
+            if searchExpanded { endSuggestions() }
+            tabbedToCards = false
+        }
+    }
     var searchFieldVisible: Bool { searchExpanded && !tabbedToCards }
 
     func switchSearchFocus(firstClipID: UUID?) {
@@ -72,7 +139,51 @@ final class PanelState {
         case rename(UUID)
     }
 
-    func visibleClips(_ store: ClipStore) -> [Clip] { store.filtered(query, board: board) }
+    struct SearchRequest: Hashable {
+        let query: String
+        let board: UUID?
+        let revision: Int
+    }
+
+    private(set) var searchResult: (request: SearchRequest, rows: [Clip])?
+    private(set) var searchFailed = false
+
+    func request(_ store: ClipStore) -> SearchRequest {
+        SearchRequest(query: query, board: board, revision: store.contentRevision)
+    }
+
+    @MainActor
+    func updateSearch(_ request: SearchRequest, store: ClipStore) async {
+        guard !request.query.isEmpty else {
+            searchResult = nil
+            searchFailed = false
+            return
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(90))
+            let rows = try await store.search(request.query, board: request.board)
+            guard !Task.isCancelled, request == self.request(store) else { return }
+            searchFailed = false
+            searchResult = (request, rows)
+        } catch {
+            guard !Task.isCancelled, request == self.request(store) else { return }
+            searchFailed = true
+            searchResult = (request, [])
+        }
+    }
+
+    // Commands issued during the debounce must operate on the current query, never stale results.
+    func visibleClips(_ store: ClipStore) -> [Clip] {
+        if suggesting {
+            guard let suggestedIDs else { return [] }
+            let wanted = Set(suggestedIDs)
+            let current = store.filtered("").filter { wanted.contains($0.id) }
+            let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+            return suggestedIDs.compactMap { byID[$0] }
+        }
+        if let result = searchResult, result.request == request(store) { return result.rows }
+        return store.filtered(query, board: board)
+    }
 }
 
 final class PastePanel: NSPanel {
@@ -177,6 +288,7 @@ final class PanelController {
             panel.setFrame(frame, display: true)
         }
 
+        state.destination = state.suggestionsEnabled ? NSWorkspace.shared.frontmostApplication : nil
         store.pruneExpired()
         state.query = ""
         state.boardEditor = nil
@@ -200,6 +312,8 @@ final class PanelController {
     /// Pasting hides immediately so the target app gets keyboard focus before the synthetic ⌘V.
     func hide(animated: Bool = false) {
         guard panel.isVisible else { return }
+        state.destination = nil
+        state.endSuggestions()
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         guard animated else {
@@ -235,15 +349,18 @@ final class PanelController {
             }
             return false
         }
+        let number = shortcuts.pinboardNumber(for: e)
+        let command = shortcuts.action(for: e, searchIsEmpty: !state.searchExpanded)
+        guard number != nil || command != nil else { return false }
         let clips = state.visibleClips(store)
         let index = state.cursorIndex(in: clips)
-        if let n = shortcuts.pinboardNumber(for: e) {
+        if let n = number {
             if store.pinboards.indices.contains(n - 1), let index {
                 pin(clips[index], to: store.pinboards[n - 1])
             }
             return true
         }
-        guard let action = shortcuts.action(for: e, searchIsEmpty: !state.searchExpanded) else {
+        guard let action = command else {
             return false
         }
         switch action {
@@ -270,6 +387,7 @@ final class PanelController {
             // First Esc leaves search (clears and collapses it); the next one closes the panel.
             state.query = ""
             state.searchExpanded = false
+        case .close where state.suggesting: state.endSuggestions()
         case .close: hide(animated: true)
         case .search:
             state.searchExpanded = true
@@ -310,6 +428,7 @@ final class PanelController {
             return
         }
         do {
+            let clip = try store.materialize(clip)
             let editor = ClipEditorWindow(
                 text: try store.textForEditing(clip), richText: clip.richText,
                 onSave: { [store] text, richText in
@@ -337,14 +456,16 @@ final class PanelController {
     }
 
     private func paste(_ clips: [Clip]) {
+        let target = state.destination?.bundleIdentifier
         guard store.copy(clips) else { return }
         hide()
         // Without Accessibility the synthetic ⌘V is silently dropped; ask instead of failing invisibly.
         // The clip is already on the clipboard, so a manual ⌘V still works meanwhile.
         guard AXIsProcessTrusted() else {
-            Paster.requestAccess()
+            Paster.openAccessSettings()
             return
         }
+        state.recordPaste(clips, into: target)
         // Give the target app a moment to become key again before the synthetic ⌘V.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { Paster.sendCmdV() }
     }
@@ -393,6 +514,7 @@ final class PanelController {
 
     private func switchBoard(to board: UUID?) {
         // No withAnimation here: it animated the whole card list too, making it flicker on every switch.
+        state.endSuggestions()
         state.board = board
         state.select(state.visibleClips(store).first?.id)
     }

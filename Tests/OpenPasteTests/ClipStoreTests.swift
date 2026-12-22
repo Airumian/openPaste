@@ -201,10 +201,9 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertNil(store.undoDelete())
     }
 
-    private func makeStore(limit: Int = 500) -> ClipStore {
+    private func makeStore() -> ClipStore {
         ClipStore(
-            dir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
-            limit: limit)
+            dir: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     }
 
     func testDuplicateMovesToFront() {
@@ -312,11 +311,24 @@ final class ClipStoreTests: XCTestCase {
         XCTAssertEqual(pb.data(forType: .png), png)
     }
 
-    func testLimitAndPersistence() {
-        let s = makeStore(limit: 2)
-        ["1", "2", "3"].forEach { s.add(Clip(kind: .text, text: $0)) }
-        XCTAssertEqual(s.clips.map(\.text), ["3", "2"])
-        XCTAssertEqual(reload(s).clips.map(\.text), ["3", "2"])
+    func testHistoryCanGrowPast500AcrossRestarts() {
+        let store = makeStore()
+        defer { try? FileManager.default.removeItem(at: store.dir) }
+        let now = Date()
+        store.add(Clip(kind: .text, text: "oldest", date: now.addingTimeInterval(-2 * 86_400)))
+        for i in 1...500 { store.add(Clip(kind: .text, text: "item \(i)", date: now)) }
+        let reopened = reload(store)
+        XCTAssertEqual(reopened.clips.count, 501)
+        reopened.add(Clip(kind: .text, text: "another", date: now))
+        reopened.prune(olderThanDays: nil, now: now)
+        let saved = reload(reopened)
+        XCTAssertEqual(saved.clips.count, 502)
+        XCTAssertEqual(saved.clips.last.flatMap(saved.fullText), "oldest")
+
+        saved.prune(olderThanDays: 1, now: now)
+        let pruned = reload(saved)
+        XCTAssertEqual(pruned.clips.count, 501)
+        XCTAssertTrue(pruned.filtered("oldest").isEmpty)
     }
 
     func testFilter() {
@@ -328,13 +340,13 @@ final class ClipStoreTests: XCTestCase {
     }
 
     func testPinboards() {
-        let s = makeStore(limit: 1)
+        let s = makeStore()
         s.add(Clip(kind: .text, text: "keep"))
         let board = s.addPinboard(name: "Работа")
         s.pin(s.clips[0], to: board)
-        s.add(Clip(kind: .text, text: "newer"))  // pushes "keep" out of history (limit 1), pin survives
+        s.add(Clip(kind: .text, text: "newer"))
 
-        XCTAssertEqual(s.filtered("").map(\.text), ["newer"])
+        XCTAssertEqual(s.filtered("").map(\.text), ["newer", "keep"])
         XCTAssertEqual(s.filtered("", board: board.id).map(\.text), ["keep"])
 
         s.clear()

@@ -9,6 +9,20 @@ enum Paster {
             [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
     }
 
+    static var accessPane: String {
+        if #available(macOS 27, *) { return "Управление устройством и доступ к данным" }
+        return "Универсальный доступ"
+    }
+
+    @MainActor
+    static func openAccessSettings() {
+        let prefix = "x-apple.systempreferences:com.apple.preference.security"
+        for path in ["?Privacy_Accessibility", "?Privacy", ""] {
+            if let url = URL(string: prefix + path), NSWorkspace.shared.open(url) { return }
+        }
+        requestAccess()
+    }
+
     static func sendCmdV() {
         let src = CGEventSource(stateID: .combinedSessionState)
         for down in [true, false] {

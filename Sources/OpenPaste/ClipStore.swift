@@ -21,6 +21,15 @@ struct Clip: Codable, Identifiable, Equatable {
 }
 
 extension Clip {
+    // SQLite keeps the text and RTF for cold rows. Images already live in sidecar files.
+    var isDeferred: Bool { kind != .image && text == nil }
+
+    mutating func unload() {
+        guard kind != .image else { return }
+        text = nil
+        richText = nil
+    }
+
     var canEditContents: Bool { kind == .text || kind == .link }
     /// Copied Finder files; their paths are stored newline-separated in `text` so search finds them.
     var files: [URL] {
@@ -37,11 +46,19 @@ struct Pinboard: Codable, Identifiable, Equatable {
 
 @Observable
 final class ClipStore {
-    private(set) var clips: [Clip] = []
+    private(set) var clips: [Clip] = [] {
+        didSet {
+            contentRevision &+= 1
+            boardCache = nil
+        }
+    }
+    // A scroll-position change invalidates the panel body but not the visible board's order.
+    @ObservationIgnored private var boardCache: (board: UUID?, rows: [Clip])?
+    private(set) var contentRevision = 0
+    private(set) var storageRevision = 0
     private(set) var pinboards: [Pinboard] = []
     private(set) var persistenceError: String?
     let dir: URL
-    let limit: Int
     private var lastChange = NSPasteboard.general.changeCount
     private var timer: Timer?
     private var ticks = 0
@@ -75,11 +92,9 @@ final class ClipStore {
         dir: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[
             0
         ]
-        .appendingPathComponent("OpenPaste"),
-        limit: Int = 500
+        .appendingPathComponent("OpenPaste")
     ) {
         self.dir = dir
-        self.limit = limit
         database = ClipDatabase(dir: dir)
         try? FileManager.default.createDirectory(at: imagesDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: textsDir, withIntermediateDirectories: true)
@@ -191,14 +206,11 @@ final class ClipStore {
     }
 
     func add(_ clip: Clip) {
-        var clip = clip
+        guard var clip = resolved([clip])?.first else { return }
         if clip.textFile == nil, let text = clip.text, text.utf8.count > Self.bigTextBytes {
             // Keep multi-MB logs out of memory; search and cards only need the start.
-            let file = "\(clip.id).txt"
             do {
-                try text.write(
-                    to: textsDir.appendingPathComponent(file), atomically: true, encoding: .utf8)
-                clip.textFile = file
+                clip.textFile = try HistoryCompression.writeText(text, to: textsDir, id: clip.id)
                 clip.textLength = text.count
                 clip.text = String(text.prefix(Self.previewChars))
             } catch {
@@ -206,14 +218,20 @@ final class ClipStore {
             }
         }
         // Duplicates move to the front of their board. Big texts compare only previews, so they never dedupe.
-        if clip.textFile == nil, let text = clip.text,
-            let i = clips.firstIndex(where: {
-                // Same text with or without formatting is one card; the newest copy's formatting wins.
-                $0.textFile == nil && $0.text == text && $0.pinboardID == clip.pinboardID
-            })
-        {
-            clip.title = clip.title ?? clips[i].title  // a re-copied clip keeps the name the user gave it
-            clips.remove(at: i)
+        if clip.textFile == nil, let text = clip.text {
+            var matches = Set<UUID>()
+            if clips.contains(where: { $0.isDeferred && $0.pinboardID == clip.pinboardID }) {
+                do {
+                    matches = try Self.io.sync { try database.duplicates(text, board: clip.pinboardID) }
+                } catch { persistenceError = error.localizedDescription }
+            }
+            if let i = clips.firstIndex(where: {
+                $0.textFile == nil && $0.pinboardID == clip.pinboardID
+                    && ($0.isDeferred ? matches.contains($0.id) : $0.text == text)
+            }) {
+                clip.title = clip.title ?? clips[i].title
+                clips.remove(at: i)
+            }
         }
         if let hash = clip.imageHash,
             let i = clips.firstIndex(where: {
@@ -225,12 +243,6 @@ final class ClipStore {
         }
         clips.insert(clip, at: 0)
         changedClips.insert(clip.id)
-        // Limit applies to history only; pinned clips are kept forever.
-        while clips.filter({ $0.pinboardID == nil }).count > limit,
-            let last = clips.lastIndex(where: { $0.pinboardID == nil })
-        {
-            scheduleFileRemoval(of: clips.remove(at: last))
-        }
         save()
     }
 
@@ -246,9 +258,9 @@ final class ClipStore {
         let removed = clips.enumerated().compactMap { index, clip in
             ids.contains(clip.id) ? (clip: clip, index: index) : nil
         }
-        guard !removed.isEmpty else { return }
+        guard !removed.isEmpty, let complete = resolved(removed.map(\.clip)) else { return }
         trash.forEach { scheduleFileRemoval(of: $0.clip) }
-        trash = removed
+        trash = zip(complete, removed.map(\.index)).map { (clip: $0, index: $1) }
         clips.removeAll { ids.contains($0.id) }
         save()
     }
@@ -345,7 +357,8 @@ final class ClipStore {
     }
 
     func pin(_ clip: Clip, to board: Pinboard) {
-        add(duplicate(clip, into: board.id))
+        guard let full = resolved([clip])?.first else { return }
+        add(duplicate(full, into: board.id))
     }
 
     /// Copy with its own id and image file, so deleting one never breaks the other.
@@ -360,7 +373,7 @@ final class ClipStore {
                 at: src, to: imagesDir.appendingPathComponent(copy.imageFile!))
         }
         if let file = clip.textFile {
-            copy.textFile = "\(copy.id).txt"
+            copy.textFile = copy.id.uuidString + (file.hasSuffix(".lzfse") ? ".txt.lzfse" : ".txt")
             try? FileManager.default.copyItem(
                 at: textsDir.appendingPathComponent(file),
                 to: textsDir.appendingPathComponent(copy.textFile!))
@@ -375,7 +388,7 @@ final class ClipStore {
 
     @discardableResult
     func copy(_ selection: [Clip], to pb: NSPasteboard = .general) -> Bool {
-        guard !selection.isEmpty else { return false }
+        guard !selection.isEmpty, let selection = resolved(selection) else { return false }
         let groups = selection.map { clip -> [any NSPasteboardWriting] in
             if clip.kind == .file { return clip.files.map { $0 as NSURL } }
             let item = NSPasteboardItem()
@@ -438,15 +451,15 @@ final class ClipStore {
 
     /// Whole text for pasting and dragging; `clip.text` may be just a preview.
     func fullText(_ clip: Clip) -> String? {
-        clip.textFile.flatMap {
-            try? String(contentsOf: textsDir.appendingPathComponent($0), encoding: .utf8)
-        }
-            ?? clip.text
+        if clip.isDeferred { return resolved([clip])?.first.flatMap(fullText) }
+        guard let file = clip.textFile else { return clip.text }
+        return try? HistoryCompression.readText(textsDir.appendingPathComponent(file))
     }
 
     func textForEditing(_ clip: Clip) throws -> String {
+        let clip = try materialize(clip)
         guard let file = clip.textFile else { return clip.text ?? "" }
-        return try String(contentsOf: textsDir.appendingPathComponent(file), encoding: .utf8)
+        return try HistoryCompression.readText(textsDir.appendingPathComponent(file))
     }
 
     func editContents(of id: UUID, text: String, richText: Data?) throws {
@@ -458,9 +471,7 @@ final class ClipStore {
         clip.richText = richText
         if clip.textFile != nil || text.utf8.count > Self.bigTextBytes {
             // The on-disk record still points to the old contents until the database commits.
-            let file = "\(UUID()).txt"
-            try text.write(
-                to: textsDir.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            let file = try HistoryCompression.writeText(text, to: textsDir, id: UUID())
             scheduleFileRemoval(of: clip)
             clip.textFile = file
             clip.textLength = text.count
@@ -477,18 +488,118 @@ final class ClipStore {
     func rename(_ clip: Clip, to title: String) {
         guard let i = clips.firstIndex(where: { $0.id == clip.id }) else { return }
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        clips[i].title = trimmed.isEmpty ? nil : trimmed
+        guard var full = resolved([clips[i]])?.first else { return }
+        full.title = trimmed.isEmpty ? nil : trimmed
+        clips[i] = full
         changedClips.insert(clip.id)
         save()
     }
 
-    func filtered(_ query: String, board: UUID? = nil) -> [Clip] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        return clips.filter {
-            $0.pinboardID == board
-                && (q.isEmpty || $0.text?.localizedCaseInsensitiveContains(q) == true
-                    || $0.title?.localizedCaseInsensitiveContains(q) == true)
+    func materialize(_ clip: Clip) throws -> Clip {
+        guard clip.isDeferred else { return clip }
+        return try Self.io.sync { try database.read([clip])[0] }
+    }
+
+    private func resolved(_ rows: [Clip]) -> [Clip]? {
+        guard rows.contains(where: \.isDeferred) else { return rows }
+        do { return try Self.io.sync { try database.read(rows) } }
+        catch {
+            persistenceError = error.localizedDescription
+            return nil
         }
+    }
+
+    // One stable slot per ID. Read ahead in both directions without changing the array SwiftUI sees.
+    func page(at index: Int, in rows: [Clip]) async throws -> Clip {
+        let stride = ClipDatabase.pageSize / 2
+        let start = max(0, (index / stride) * stride - stride / 2)
+        let page = Array(rows[start...].prefix(ClipDatabase.pageSize))
+        return try await withCheckedThrowingContinuation { continuation in
+            Self.io.async { [database] in
+                continuation.resume(with: Result { try database.read(page)[index - start] })
+            }
+        }
+    }
+
+    private static func filter(_ rows: [Clip], query: String, board: UUID?, database: ClipDatabase)
+        throws -> [Clip]
+    {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        let candidates = rows.filter { $0.pinboardID == board }
+        guard !q.isEmpty else { return candidates }
+        let matches = candidates.contains(where: \.isDeferred)
+            ? try database.matching(q, board: board) : []
+        return candidates.filter {
+            $0.title?.localizedCaseInsensitiveContains(q) == true
+                || ($0.isDeferred ? matches.contains($0.id) : $0.text?.localizedCaseInsensitiveContains(q) == true)
+        }
+    }
+
+    func filtered(_ query: String, board: UUID? = nil) -> [Clip] {
+        let rows = clips
+        if query.isEmpty {
+            if let cached = boardCache, cached.board == board { return cached.rows }
+            let visible = rows.filter { $0.pinboardID == board }
+            boardCache = (board, visible)
+            return visible
+        }
+        do {
+            return try Self.io.sync {
+                try Self.filter(rows, query: query, board: board, database: database)
+            }
+        } catch {
+            persistenceError = error.localizedDescription
+            return []
+        }
+    }
+
+    @MainActor
+    func search(_ query: String, board: UUID?) async throws -> [Clip] {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.io.async { [database, clips] in
+                continuation.resume(with: Result {
+                    try Self.filter(clips, query: query, board: board, database: database)
+                })
+            }
+        }
+    }
+
+    // Keep at most eight results and release each page before requesting another one.
+    @MainActor
+    func suggestions(for context: SuggestionContext) async throws -> [UUID] {
+        guard context.kind != "unknown" else { return [] }
+        let history = filtered("")
+        var best: [(id: UUID, score: Int, index: Int)] = []
+        for start in stride(from: 0, to: history.count, by: ClipDatabase.pageSize) {
+            try Task.checkCancellation()
+            let page = Array(history[start...].prefix(ClipDatabase.pageSize))
+            let ranked: [(id: UUID, score: Int, index: Int)] = try await withCheckedThrowingContinuation { continuation in
+                Self.io.async { [database] in
+                    continuation.resume(with: Result {
+                        try database.suggestionPage(page).enumerated().compactMap { offset, clip in
+                            let index = start + offset
+                            guard let score = context.score(clip, position: index) else { return nil }
+                            return (clip.id, score, index)
+                        }
+                    })
+                }
+            }
+            best = Array((best + ranked).sorted {
+                $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score
+            }.prefix(8))
+        }
+        return best.map(\.id)
+    }
+
+    private func unloadSavedRows() {
+        guard clips.count > ClipDatabase.pageSize else { return }
+        var rows = clips
+        var changed = false
+        for i in ClipDatabase.pageSize..<rows.count where rows[i].kind != .image && !rows[i].isDeferred {
+            rows[i].unload()
+            changed = true
+        }
+        if changed { clips = rows }
     }
 
     func imageURL(_ clip: Clip) -> URL? {
@@ -499,6 +610,12 @@ final class ClipStore {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.contains(where: \.isWhitespace), let url = URL(string: t) else { return false }
         return (url.scheme == "http" || url.scheme == "https") && url.host != nil
+    }
+
+    // Thumbnail decoding uses only immutable paths and thread-safe caches, off the UI executor.
+    nonisolated func cardMedia(_ clip: Clip) async -> (NSImage?, CGSize?) {
+        guard !Task.isCancelled else { return (nil, nil) }
+        return (thumbnail(clip), imageSize(clip))
     }
 
     /// Small preview for cards; full images stay on disk for pasting. Generated once, then served from disk/memory.
@@ -522,7 +639,7 @@ final class ClipStore {
             guard let cg = Self.makeThumbnail(src),
                 let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
             else { return nil }
-            try? png.write(to: dst)
+            try? png.write(to: dst, options: .atomic)
         }
         guard let image = NSImage(contentsOf: dst) else { return nil }
         thumbCache.setObject(image, forKey: key)
@@ -557,6 +674,48 @@ final class ClipStore {
 
     static func thumbnailURL(for image: URL) -> URL {
         image.deletingPathExtension().appendingPathExtension("thumb.png")
+    }
+
+    @MainActor
+    func historyDiskUsage() async throws -> Int64 {
+        let history = filtered("")
+        guard !history.isEmpty else { return 0 }
+        let hasPins = history.count != clips.count
+        let databaseBytes: Int64 = try await withCheckedThrowingContinuation { continuation in
+            Self.io.async { [database] in
+                continuation.resume(with: Result { try database.historyBytes(hasPins: hasPins) })
+            }
+        }
+        let attachments = try await Self.attachmentBytes(history, images: imagesDir, texts: textsDir)
+        return databaseBytes + attachments
+    }
+
+    // Only inspect files owned by current history cards. Finder references, undo files
+    // and attachments belonging to pinboards do not contribute to this counter.
+    private static func attachmentBytes(_ history: [Clip], images: URL, texts: URL) async throws
+        -> Int64
+    {
+        var files = Set<URL>()
+        for clip in history {
+            if let name = clip.textFile { files.insert(texts.appendingPathComponent(name)) }
+            if let name = clip.imageFile {
+                let image = images.appendingPathComponent(name)
+                files.insert(image)
+                files.insert(thumbnailURL(for: image))
+            }
+        }
+        var total: Int64 = 0
+        for url in files {
+            try Task.checkCancellation()
+            do {
+                let size = try url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+                total += Int64(size.totalFileAllocatedSize ?? size.fileSize ?? 0)
+            } catch CocoaError.fileReadNoSuchFile {
+                // A thumbnail may not have been generated yet.
+                continue
+            }
+        }
+        return total
     }
 
     private func scheduleFileRemoval(of clip: Clip) {
@@ -616,11 +775,70 @@ final class ClipStore {
         case .success:
             needsSave = false
             changedClips.removeAll()
+            unloadSavedRows()
             removeUnreferencedFiles()
+            storageRevision &+= 1
             persistenceError = nil
         case .failure(let error):
             needsSave = true
             persistenceError = error.localizedDescription
         }
+    }
+}
+
+extension ClipStore {
+    @MainActor
+    func importPaste(from folder: URL = PasteImport.folder) async throws -> String {
+        guard storageReady else { throw PasteImport.Failure.storage }
+        let history = clips.filter { $0.pinboardID == nil }
+        let revision = saveRevision
+        let days = Self.retentionDays
+        let destination = dir
+        let batch = try await Task.detached(priority: .userInitiated) { [database] in
+            try PasteImport.checkAccess(to: folder)
+            var seen = Set<String>()
+            for offset in stride(from: 0, to: history.count, by: ClipDatabase.pageSize) {
+                let rows = Array(history[offset...].prefix(ClipDatabase.pageSize))
+                let page = try Self.io.sync { try database.read(rows) }
+                for clip in page {
+                    if let key = PasteImport.key(clip, dir: destination) { seen.insert(key) }
+                }
+            }
+            return try PasteImport.read(
+                folder: folder, destination: destination, seen: seen, days: days)
+        }.value
+        guard !batch.clips.isEmpty else { return batch.summary }
+
+        // A copy, edit or deletion while reading can invalidate the duplicate check.
+        guard revision == saveRevision, days == Self.retentionDays else {
+            batch.discardFiles(in: dir)
+            throw PasteImport.Failure.changed
+        }
+        // Merge newest first without moving existing cards relative to each other.
+        var merged = [Clip]()
+        merged.reserveCapacity(clips.count + batch.clips.count)
+        var incoming = batch.clips[...]
+        for clip in clips {
+            if clip.pinboardID == nil {
+                while let next = incoming.first, next.date > clip.date {
+                    merged.append(incoming.removeFirst())
+                }
+            }
+            merged.append(clip)
+        }
+        merged.append(contentsOf: incoming)
+        let changed = changedClips.union(batch.clips.map(\.id))
+        do {
+            try Self.io.sync { [database, pinboards] in
+                try database.save(clips: merged, pinboards: pinboards, changed: changed)
+            }
+        } catch {
+            batch.discardFiles(in: dir)
+            throw error
+        }
+        saveRevision += 1
+        clips = merged
+        finishSave(.success(()), revision: saveRevision)
+        return batch.summary
     }
 }
