@@ -41,6 +41,36 @@ final class HistoryPagingTests: XCTestCase {
         XCTAssertEqual(state.visibleClips(store).map(\.id), [order[4998]])
     }
 
+    @MainActor
+    func testSearchKeepsLastFrameUntilNextPageIsReady() async throws {
+        let store = try fixture()
+        let state = PanelState()
+        state.query = "Запись 2"
+        let pending = state.displayedClips(store)
+        XCTAssertEqual(pending.rows.map(\.id), store.clips.map(\.id))
+        XCTAssertEqual(pending.query, "")
+
+        await state.updateSearch(state.request(store), store: store)
+        let first = state.displayedClips(store)
+        XCTAssertEqual(first.query, "Запись 2")
+        XCTAssertTrue(first.rows.prefix(ClipDatabase.pageSize).allSatisfy { !$0.isDeferred })
+        XCTAssertTrue(first.rows.last?.isDeferred == true)
+
+        state.query = "Запись 299"
+        XCTAssertEqual(state.displayedClips(store).rows, first.rows)
+        XCTAssertEqual(state.visibleClips(store).first?.id, store.clips.last?.id)
+        await state.updateSearch(state.request(store), store: store)
+        XCTAssertEqual(state.displayedClips(store).rows.first?.text, "Запись 299")
+        XCTAssertTrue(store.clips.last?.isDeferred == true)
+
+        state.query = "no matches"
+        await state.updateSearch(state.request(store), store: store)
+        state.query = "Запись"
+        XCTAssertTrue(state.displayedClips(store).rows.isEmpty)
+        state.query = ""
+        XCTAssertEqual(state.displayedClips(store).rows.count, store.clips.count)
+    }
+
     func testDeferredEditsAndUndoPreserveRichText() throws {
         let store = try fixture()
         let old = store.clips[111]

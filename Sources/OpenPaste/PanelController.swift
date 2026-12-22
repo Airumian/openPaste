@@ -121,6 +121,11 @@ final class PanelState {
     }
     var searchFieldVisible: Bool { searchExpanded && !tabbedToCards }
 
+    func collapseEmptySearch() {
+        guard searchFieldVisible, query.isEmpty else { return }
+        searchExpanded = false
+    }
+
     func switchSearchFocus(firstClipID: UUID?) {
         if tabbedToCards {
             searchExpanded = true
@@ -170,6 +175,16 @@ final class PanelState {
             searchFailed = true
             searchResult = (request, [])
         }
+    }
+
+    // While typing, display the last complete page for this board. Only commands use
+    // visibleClips to resolve a pending query immediately.
+    func displayedClips(_ store: ClipStore) -> (rows: [Clip], query: String) {
+        guard !query.isEmpty else { return (visibleClips(store), "") }
+        if let result = searchResult, result.request.board == board {
+            return (result.rows, result.request.query)
+        }
+        return (store.filtered("", board: board), "")
     }
 
     // Commands issued during the debounce must operate on the current query, never stale results.
@@ -387,6 +402,8 @@ final class PanelController {
             // First Esc leaves search (clears and collapses it); the next one closes the panel.
             state.query = ""
             state.searchExpanded = false
+            // Restore type-to-search even if an outside click previously blurred the field.
+            state.searchFocusRequest = Date()
         case .close where state.suggesting: state.endSuggestions()
         case .close: hide(animated: true)
         case .search:
@@ -457,8 +474,10 @@ final class PanelController {
 
     private func paste(_ clips: [Clip]) {
         let target = state.destination?.bundleIdentifier
-        guard store.copy(clips) else { return }
+        let plainText = UserDefaults.standard.bool(forKey: PasteMode.plainTextKey)
+        guard store.copy(clips, plainText: plainText) else { return }
         hide()
+        guard PasteMode.current() == .activeApplication else { return }
         // Without Accessibility the synthetic ⌘V is silently dropped; ask instead of failing invisibly.
         // The clip is already on the clipboard, so a manual ⌘V still works meanwhile.
         guard AXIsProcessTrusted() else {

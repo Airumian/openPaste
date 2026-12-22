@@ -67,8 +67,7 @@ struct PanelView: View {
     private var panelContent: some View {
         let request = state.request(store)
         let pending = !request.query.isEmpty && state.searchResult?.request != request
-        let clips = request.query.isEmpty ? state.visibleClips(store)
-            : (state.searchResult?.request.board == request.board ? state.searchResult?.rows : nil) ?? []
+        let (clips, displayedQuery) = state.displayedClips(store)
         let selected = state.selectedIDs(in: clips)
         return VStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -105,62 +104,63 @@ struct PanelView: View {
             .padding(.horizontal, 13)
             .frame(height: 36)
 
-            if state.preparingSuggestions {
-                ProgressView("Подбираю карточки…").controlSize(.small).frame(maxHeight: .infinity)
-            } else if state.suggesting && clips.isEmpty {
-                Text(state.suggestionMessage ?? "Для этого окна нет подходящих карточек")
-                    .foregroundStyle(.secondary).frame(maxHeight: .infinity)
-            } else if pending && clips.isEmpty {
-                ProgressView().controlSize(.small).frame(maxHeight: .infinity)
-            } else if clips.isEmpty {
-                Text(
-                    !state.query.isEmpty
-                        ? (state.searchFailed ? "Не удалось выполнить поиск" : "Ничего не найдено")
-                        : state.board == nil ? "История пуста" : "Пинборд пуст"
-                )
-                .font(.system(size: 22))  // large and quiet, as in Paste
-                .foregroundStyle(.tertiary)
-                .frame(maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal) {
-                        LazyHStack(spacing: 24) {
-                            ForEach(ClipSlots(rows: clips)) { slot in
-                                ClipSlotView(store: store, rows: clips, index: slot.index) { clip, image, size in
-                                    card(clip, index: slot.index, selected: selected.contains(slot.id),
-                                         image: image, size: size)
+            ZStack {
+                if state.preparingSuggestions {
+                    ProgressView("Подбираю карточки…").controlSize(.small).frame(maxHeight: .infinity)
+                } else if state.suggesting && clips.isEmpty {
+                    Text(state.suggestionMessage ?? "Для этого окна нет подходящих карточек")
+                        .foregroundStyle(.secondary).frame(maxHeight: .infinity)
+                } else if clips.isEmpty {
+                    Text(
+                        !displayedQuery.isEmpty
+                            ? (state.searchFailed ? "Не удалось выполнить поиск" : "Ничего не найдено")
+                            : state.board == nil ? "История пуста" : "Пинборд пуст"
+                    )
+                    .font(.system(size: 22))  // large and quiet, as in Paste
+                    .foregroundStyle(.tertiary)
+                    .frame(maxHeight: .infinity)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal) {
+                            LazyHStack(spacing: 24) {
+                                ForEach(ClipSlots(rows: clips)) { slot in
+                                    ClipSlotView(store: store, rows: clips, index: slot.index) { clip, image, size in
+                                        card(clip, index: slot.index, selected: selected.contains(slot.id),
+                                             image: image, size: size)
+                                    }
+                                    .id(slot.id)
+                                    .transition(CardTransition())
                                 }
-                                .id(slot.id)
-                                .transition(CardRemoval())
+                            }
+                            .scrollTargetLayout()
+                            .padding(.horizontal, 24)
+                            .id(Self.stripStart)  // scrolling to the whole strip keeps its leading padding
+                        }
+                        .scrollPosition(id: $leadingClip)
+                        .allowsHitTesting(!pending)
+                        .scrollIndicators(.never)
+                        .onChange(of: displayedQuery) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        }
+                        .onChange(of: state.cursor) { _, id in
+                            guard let id, clips.contains(where: { $0.id == id }) else { return }
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+                                proxy.scrollTo(id, anchor: .center)
                             }
                         }
-                        .scrollTargetLayout()
-                        .padding(.horizontal, 24)
-                        .id(Self.stripStart)  // scrolling to the whole strip keeps its leading padding
-                    }
-                    .scrollPosition(id: $leadingClip)
-                    .allowsHitTesting(!pending)
-                    .scrollIndicators(.never)
-                    .onChange(of: state.searchResult?.request.query) { _, _ in
-                        proxy.scrollTo(Self.stripStart, anchor: .leading)
-                    }
-                    .onChange(of: state.cursor) { _, id in
-                        guard let id, clips.contains(where: { $0.id == id }) else { return }
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                            proxy.scrollTo(id, anchor: .center)
+                        .onChange(of: state.shownAt) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
                         }
-                    }
-                    .onChange(of: state.shownAt) { _, _ in
-                        proxy.scrollTo(Self.stripStart, anchor: .leading)
-                    }
-                    .onChange(of: state.tabbedToCards) { _, onCards in
-                        if onCards { proxy.scrollTo(Self.stripStart, anchor: .leading) }
-                    }
-                    .onChange(of: state.board) { _, _ in
-                        proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        .onChange(of: state.tabbedToCards) { _, onCards in
+                            if onCards { proxy.scrollTo(Self.stripStart, anchor: .leading) }
+                        }
+                        .onChange(of: state.board) { _, _ in
+                            proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        }
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: displayedQuery)
         }
         .task(id: state.suggestionRequest) { [token = state.suggestionRequest] in
             if let token { await state.suggest(token, store: store) }
@@ -583,6 +583,14 @@ struct PanelView: View {
         }
         .frame(width: width, height: searchMode ? 32 : 34, alignment: .leading)
         .background(Capsule().fill(.quaternary).opacity(searchMode ? 1 : 0))
+        .background {
+            if searchMode {
+                CommitOnOutsideClick(waitForRelease: state.query.isEmpty) {
+                    if focus == .search { focus = nil }
+                    state.collapseEmptySearch()
+                }
+            }
+        }
         .overlay {
             Capsule().strokeBorder(
                 Color.accentColor.opacity(searchMode && focus == .search ? 0.9 : 0), lineWidth: 2)
@@ -658,10 +666,8 @@ private struct ClipSlotView<Content: View>: View {
     var body: some View {
         let row = rows[index]
         ZStack {
-            if !row.isDeferred {
-                content(row, media.0, media.1)
-            } else if let loaded, loaded.id == row.id {
-                content(loaded, media.0, media.1)
+            if let clip = row.isDeferred ? loaded : row, clip.id == row.id {
+                content(clip, media.0, media.1)
             } else {
                 RoundedRectangle(cornerRadius: 18).fill(.quaternary)
                     .overlay { if failed { Text("Не удалось загрузить") } }
@@ -690,11 +696,13 @@ extension EnvironmentValues {
     @Entry fileprivate var cardIsRemoving = false
 }
 
-private struct CardRemoval: Transition {
+private struct CardTransition: Transition {
     func body(content: Content, phase: TransitionPhase) -> some View {
         content
             .environment(\.cardIsRemoving, phase == .didDisappear)
-            .opacity(phase == .didDisappear ? 0 : 1)
+            .opacity(phase == .identity ? 1 : 0)
+            .offset(y: phase == .willAppear ? 5 : 0)
+            .scaleEffect(phase == .willAppear ? 0.98 : 1)
     }
 }
 

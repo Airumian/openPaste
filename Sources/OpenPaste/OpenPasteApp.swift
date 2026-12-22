@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let shortcuts = ShortcutStore()
     lazy var panel = PanelController(store: store, shortcuts: shortcuts)
     private var hotKey: HotKey?
-    private var settingsWindow: NSWindow?
+    private var settingsWindow: SettingsWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)  // no Dock icon
@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcuts.applyGlobalShortcut = { [weak self] in self?.hotKey?.setShortcut($0) }
         shortcuts.recordingChanged = { [weak self] in self?.hotKey?.setSuspended($0) }
         shortcuts.errorMessage = hotKey?.setShortcut(shortcuts[.togglePanel])
-        Paster.requestAccess()
+        if PasteMode.current() == .activeApplication { Paster.requestAccess() }
         panel.show()
     }
 
@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     rootView: SettingsView(store: store, shortcuts: shortcuts)))
             window.title = "Настройки OpenPaste"
             window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
@@ -58,11 +59,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsWindow = window
         }
         panel.hide()
-        NSApp.activate()
-        settingsWindow?.deminiaturize(nil)
-        // Activation can complete after the menu action returns.
-        settingsWindow?.orderFrontRegardless()
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        // Let the nonactivating panel and its menu finish releasing keyboard focus.
+        DispatchQueue.main.async { [weak self] in
+            self?.settingsWindow?.present()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

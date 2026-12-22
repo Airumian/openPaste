@@ -91,6 +91,24 @@ final class ShortcutTests: XCTestCase {
         }
     }
 
+    func testOutsideClickCollapsesOnlyEmptySearchAndKeepsSelection() {
+        let state = PanelState()
+        let id = UUID()
+        state.query = "abc"
+        state.select(id)
+        state.collapseEmptySearch()
+        XCTAssertTrue(state.searchFieldVisible)
+        XCTAssertEqual(state.query, "abc")
+        XCTAssertEqual(state.cursor, id)
+
+        state.query = ""
+        state.select(id)
+        XCTAssertTrue(state.searchFieldVisible)
+        state.collapseEmptySearch()
+        XCTAssertFalse(state.searchExpanded)
+        XCTAssertEqual(state.cursor, id)
+    }
+
     func testTabSwitchesBetweenCardsAndSearch() {
         for query in ["", "a"] {
             let state = PanelState()

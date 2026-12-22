@@ -7,14 +7,20 @@ struct HistorySettingsView: View {
     @Environment(\.controlActiveState) private var activeState
     @State private var diskUsage: String?
     @State private var confirmClear = false
+    @State private var pendingRetention: ClipStore.RetentionChange?
 
     @State private var importing = false
     @State private var report: String?
 
     private let options = ClipStore.retentionOptions
 
-    private var retentionSelection: Binding<Double> {
-        Binding(get: { Double(retention) }, set: { retention = Int($0.rounded()) })
+    private var retentionSelection: Binding<Int> {
+        Binding(
+            get: { pendingRetention?.index ?? retention },
+            set: { index in
+                guard index != retention else { return }
+                pendingRetention = store.changeRetention(to: index)
+            })
     }
 
     var body: some View {
@@ -26,21 +32,25 @@ struct HistorySettingsView: View {
 
             SettingsCard {
                 VStack(spacing: 4) {
-                    // Keep the continuous slider's accent fill and round knob; round the stored value instead.
-                    Slider(value: retentionSelection, in: 0...Double(options.count - 1)) {
-                        Text("Сохранять историю")
-                    }
-                    .labelsHidden()
-                    .accessibilityValue(options[min(max(retention, 0), options.count - 1)].title)
-
-                    HStack(spacing: 0) {
-                        ForEach(options.indices, id: \.self) { i in
-                            if i > 0 { Spacer(minLength: 0) }
-                            Circle().fill(.tertiary).frame(width: 3, height: 3)
+                    RetentionSlider(selection: retentionSelection, titles: options.map(\.title))
+                        .alert(
+                            "Удалить \(Format.items(pendingRetention?.expiredIDs.count ?? 0)) из истории?",
+                            isPresented: Binding(
+                                get: { pendingRetention != nil },
+                                set: { if !$0 { pendingRetention = nil } }
+                            ),
+                            presenting: pendingRetention
+                        ) { change in
+                            Button("Удалить", role: .destructive) {
+                                if let updated = store.changeRetention(to: change.index, confirmed: change) {
+                                    // Present the revised count after the current alert has closed.
+                                    DispatchQueue.main.async { pendingRetention = updated }
+                                }
+                            }
+                            Button("Отмена", role: .cancel) {}
+                        } message: { change in
+                            Text("Новый срок хранения — «\(options[change.index].title)». Закреплённые карточки останутся. Отменить удаление нельзя.")
                         }
-                    }
-                    .padding(.horizontal, 9)
-                    .accessibilityHidden(true)
 
                     HStack(spacing: 0) {
                         ForEach(options.indices, id: \.self) { i in
@@ -56,31 +66,21 @@ struct HistorySettingsView: View {
                 Divider()
 
                 HStack(spacing: 12) {
-                    Text("В истории: \(store.filtered("").count) · \(diskUsage ?? "…")")
+                    Text("У вас \(Format.items(store.filtered("").count)) (\(diskUsage ?? "…"))")
                         .monospacedDigit()
                         .help("Оценка размера истории на диске с изображениями, миниатюрами и текстами. Пинборды не учитываются.")
-                        .font(.system(size: 11))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
-                    Button {
-                        confirmClear = true
-                    } label: {
-                        Text("Стереть историю…")
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                            .background(
-                                Color(nsColor: .quaternaryLabelColor),
-                                in: .rect(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-                    .confirmationDialog("Стереть всю историю?", isPresented: $confirmClear) {
-                        Button("Стереть", role: .destructive, action: store.clear)
-                        Button("Отмена", role: .cancel) {}
-                    } message: {
-                        Text(
-                            "Закреплённые в пинбордах карточки останутся. Это действие нельзя отменить."
-                        )
-                    }
+                    Button("Стереть историю…") { confirmClear = true }
+                        .confirmationDialog("Стереть всю историю?", isPresented: $confirmClear) {
+                            Button("Стереть", role: .destructive, action: store.clear)
+                            Button("Отмена", role: .cancel) {}
+                        } message: {
+                            Text(
+                                "Закреплённые в пинбордах карточки останутся. Это действие нельзя отменить."
+                            )
+                        }
                 }
                 .padding(.vertical, 10)
                 Divider()
@@ -130,7 +130,6 @@ struct HistorySettingsView: View {
                 if !Task.isCancelled { diskUsage = "—" }
             }
         }
-        .onChange(of: retention) { store.pruneExpired() }
     }
 
     private func importPaste() {

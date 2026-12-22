@@ -299,14 +299,41 @@ final class ClipStore {
     /// Applies the user's retention setting (on launch, before the panel shows, when the setting changes).
     func pruneExpired() { prune(olderThanDays: Self.retentionDays) }
 
-    /// Drops history clips older than `days`; pinned clips are never expired.
+    struct RetentionChange: Equatable {
+        let index: Int
+        let expiredIDs: Set<UUID>
+    }
+
+    /// Return a proposal without changing preferences or history until the exact set is approved.
+    func changeRetention(
+        to index: Int, confirmed: RetentionChange? = nil, now: Date = Date(),
+        defaults: UserDefaults = .standard
+    ) -> RetentionChange? {
+        let expired = expiredHistory(olderThanDays: Self.retentionOptions[index].days, now: now)
+        if !expired.isEmpty {
+            let proposal = RetentionChange(index: index, expiredIDs: Set(expired.map(\.id)))
+            guard proposal == confirmed else { return proposal }
+        }
+        defaults.set(index, forKey: Self.retentionKey)
+        removeExpired(expired)
+        return nil
+    }
+
     func prune(olderThanDays days: Int?, now: Date = Date()) {
-        guard let days else { return }
+        removeExpired(expiredHistory(olderThanDays: days, now: now))
+    }
+
+    private func expiredHistory(olderThanDays days: Int?, now: Date) -> [Clip] {
+        guard let days else { return [] }
         let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
-        let expired = clips.filter { $0.pinboardID == nil && $0.date < cutoff }
+        return clips.filter { $0.pinboardID == nil && $0.date < cutoff }
+    }
+
+    private func removeExpired(_ expired: [Clip]) {
         guard !expired.isEmpty else { return }
+        let ids = Set(expired.map(\.id))
         expired.forEach(scheduleFileRemoval)
-        clips.removeAll { $0.pinboardID == nil && $0.date < cutoff }
+        clips.removeAll { ids.contains($0.id) }
         save()
     }
 
@@ -382,19 +409,19 @@ final class ClipStore {
     }
 
     /// Puts the clip back on the system pasteboard and moves it to the front.
-    func copy(_ clip: Clip, to pb: NSPasteboard = .general) {
-        copy([clip], to: pb)
+    func copy(_ clip: Clip, to pb: NSPasteboard = .general, plainText: Bool = false) {
+        copy([clip], to: pb, plainText: plainText)
     }
 
     @discardableResult
-    func copy(_ selection: [Clip], to pb: NSPasteboard = .general) -> Bool {
+    func copy(_ selection: [Clip], to pb: NSPasteboard = .general, plainText: Bool = false) -> Bool {
         guard !selection.isEmpty, let selection = resolved(selection) else { return false }
         let groups = selection.map { clip -> [any NSPasteboardWriting] in
             if clip.kind == .file { return clip.files.map { $0 as NSURL } }
             let item = NSPasteboardItem()
             if let text = fullText(clip) {
                 item.setString(text, forType: .string)
-                if let richText = clip.richText { item.setData(richText, forType: .rtf) }
+                if !plainText, let richText = clip.richText { item.setData(richText, forType: .rtf) }
             } else if let url = imageURL(clip), let png = try? Data(contentsOf: url) {
                 item.setData(png, forType: .png)  // preserve original bytes
             }
@@ -558,7 +585,11 @@ final class ClipStore {
         try await withCheckedThrowingContinuation { continuation in
             Self.io.async { [database, clips] in
                 continuation.resume(with: Result {
-                    try Self.filter(clips, query: query, board: board, database: database)
+                    var rows = try Self.filter(clips, query: query, board: board, database: database)
+                    // Publish ready-to-draw hits without materializing the rest of the history.
+                    let first = try database.read(Array(rows.prefix(ClipDatabase.pageSize)))
+                    rows.replaceSubrange(0..<first.count, with: first)
+                    return rows
                 })
             }
         }

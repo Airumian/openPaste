@@ -58,6 +58,7 @@ struct SettingsView: View {
                         case .general:
                             VStack(alignment: .leading, spacing: 16) {
                                 LoginItemSettingsView()
+                                PasteSettingsView()
                                 HistorySettingsView(store: store)
                             }
                         case .shortcuts:
@@ -75,7 +76,6 @@ struct SettingsView: View {
             .background(Color(nsColor: .controlBackgroundColor))
         }
         .font(.system(size: 13))
-        .tint(.blue)
         .frame(width: SettingsLayout.windowSize.width)
         .ignoresSafeArea()
     }
