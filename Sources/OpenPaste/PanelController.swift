@@ -1,6 +1,14 @@
 import AppKit
 import SwiftUI
 
+struct PanelScrollPosition: Equatable {
+    /// Clip at the leading edge of the strip; nil means the very beginning.
+    var anchor: UUID?
+    /// Viewport leading edge minus the anchor card's leading edge, in points.
+    /// Positive when the anchor card is cut off on the left.
+    var offset: CGFloat = 0
+}
+
 @Observable
 final class PanelState {
     let suggestionsEnabled: Bool
@@ -78,6 +86,39 @@ final class PanelState {
     private var selection: Set<UUID> = []
     var deletionSelection: UUID?
     var tabbedToCards = false
+    var cursorScrollRequest = 0
+
+    /// Position in the strip to return to on the next opening.
+    private(set) var scrollPosition = PanelScrollPosition()
+
+    /// Scrolls the strip to the active card even when its identity didn't change, e.g. pressing
+    /// ← on the first card while the strip is scrolled far down the history.
+    func revealCursor() {
+        cursorScrollRequest &+= 1
+    }
+
+    func keepScrollPosition(_ position: PanelScrollPosition) {
+        scrollPosition = position
+    }
+
+    /// History cards move to the front when pasted, shifting the rows around the old viewport.
+    /// Keep the same anchor card and shift its offset so the reopened strip lands at the same x.
+    func scrollPosition(
+        afterPasting pasted: [Clip], rows: [Clip], from current: PanelScrollPosition
+    ) -> PanelScrollPosition {
+        guard board == nil, let anchor = current.anchor,
+            let index = rows.firstIndex(where: { $0.id == anchor })
+        else { return current }
+        let pastedIDs = Set(pasted.map(\.id))
+        let movedCountBefore = rows[..<index].count { pastedIDs.contains($0.id) }
+        // Pasted history cards form the new front block in selection order; other rows follow in order.
+        let newIndex =
+            pasted.firstIndex { $0.id == anchor }
+            ?? pasted.count + index - movedCountBefore
+        return PanelScrollPosition(
+            anchor: anchor,
+            offset: current.offset - CGFloat(newIndex - index) * PanelMetrics.cardStep)
+    }
 
     func select(_ id: UUID?) {
         cursor = id
@@ -112,7 +153,15 @@ final class PanelState {
     }
     var shownAt = Date()
     var isVisible = false
-    var board: UUID? { didSet { if board != oldValue { endSuggestions(); select(nil) } } }  // nil = history
+    var board: UUID? {  // nil = history
+        didSet {
+            if board != oldValue {
+                endSuggestions()
+                scrollPosition = PanelScrollPosition()
+                select(nil)
+            }
+        }
+    }
     var searchExpanded = false {
         didSet {
             if searchExpanded { endSuggestions() }
@@ -237,14 +286,16 @@ final class PanelController {
     let shortcuts: ShortcutStore
     let state = PanelState()
     private let panel: PastePanel
+    private let pasteboard: NSPasteboard
     private var monitor: Any?
     private var hideAnimationID: UUID?
     private var clipEditor: ClipEditorWindow?
     var onSettings: () -> Void = {}
 
-    init(store: ClipStore, shortcuts: ShortcutStore) {
+    init(store: ClipStore, shortcuts: ShortcutStore, pasteboard: NSPasteboard = .general) {
         self.store = store
         self.shortcuts = shortcuts
+        self.pasteboard = pasteboard
         panel = PastePanel(
             contentRect: .zero,
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
@@ -317,6 +368,7 @@ final class PanelController {
         state.shownAt = Date()
         panel.makeKeyAndOrderFront(nil)
         withAnimation(.easeOut(duration: 0.12)) { state.isVisible = true }
+        restoreScrollPositionWhenReady()
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             guard let self, e.window === panel else { return e }
@@ -326,6 +378,12 @@ final class PanelController {
 
     /// Pasting hides immediately so the target app gets keyboard focus before the synthetic ⌘V.
     func hide(animated: Bool = false) {
+        guard panel.isVisible else { return }
+        state.keepScrollPosition(captureScrollPosition(in: state.visibleClips(store)))
+        dismiss(animated: animated)
+    }
+
+    private func dismiss(animated: Bool = false) {
         guard panel.isVisible else { return }
         state.destination = nil
         state.endSuggestions()
@@ -349,7 +407,7 @@ final class PanelController {
     }
 
     /// Assigned panel commands are handled before the search field; other keys go to search.
-    private func handle(_ e: NSEvent) -> Bool {
+    func handle(_ e: NSEvent) -> Bool {
         // A shortcut inside the SwiftUI pop-up menu isn't reliably registered until it opens.
         // Handle the standard settings command here, including while an inline editor has focus.
         if !shortcuts.isRecording, AppShortcut.openSettings.matches(e) {
@@ -363,6 +421,14 @@ final class PanelController {
                 return true
             }
             return false
+        }
+        // While editing the search text, select-all selects the whole query instead of all cards.
+        if state.searchFieldVisible, !state.query.isEmpty,
+            let editor = panel.firstResponder as? NSTextView,
+            shortcuts.action(for: e, searchIsEmpty: false) == .selectAll
+        {
+            editor.selectAll(nil)
+            return true
         }
         let number = shortcuts.pinboardNumber(for: e)
         let command = shortcuts.action(for: e, searchIsEmpty: !state.searchExpanded)
@@ -382,9 +448,19 @@ final class PanelController {
         case .previousBoard: moveBoard(-1)
         case .nextBoard: moveBoard(+1)
         case .previousClip:
-            if !clips.isEmpty { state.select(clips[max((index ?? 1) - 1, 0)].id) }
+            if !clips.isEmpty {
+                let id = clips[max((index ?? 1) - 1, 0)].id
+                let unchanged = state.cursor == id
+                state.select(id)
+                if unchanged { state.revealCursor() }
+            }
         case .nextClip:
-            if !clips.isEmpty { state.select(clips[min((index ?? -1) + 1, clips.count - 1)].id) }
+            if !clips.isEmpty {
+                let id = clips[min((index ?? -1) + 1, clips.count - 1)].id
+                let unchanged = state.cursor == id
+                state.select(id)
+                if unchanged { state.revealCursor() }
+            }
         case .extendPrevious:
             state.extendSelection(to: max((index ?? 1) - 1, 0), in: clips)
         case .extendNext:
@@ -475,8 +551,12 @@ final class PanelController {
     private func paste(_ clips: [Clip]) {
         let target = state.destination?.bundleIdentifier
         let plainText = UserDefaults.standard.bool(forKey: PasteMode.plainTextKey)
-        guard store.copy(clips, plainText: plainText) else { return }
-        hide()
+        let rows = state.visibleClips(store)
+        let current = captureScrollPosition(in: rows)
+        let position = state.scrollPosition(afterPasting: clips, rows: rows, from: current)
+        guard store.copy(clips, to: pasteboard, plainText: plainText) else { return }
+        state.keepScrollPosition(position)
+        dismiss()
         guard PasteMode.current() == .activeApplication else { return }
         // Without Accessibility the synthetic ⌘V is silently dropped; ask instead of failing invisibly.
         // The clip is already on the clipboard, so a manual ⌘V still works meanwhile.
@@ -522,6 +602,85 @@ final class PanelController {
                 [replacement, state.cursor].compactMap { $0 }.first { remaining.contains($0) })
             state.deletionSelection = nil
         }
+    }
+
+    // MARK: - Scroll position
+
+    /// Horizontal card strip (the compact pinboard tabs strip is much shorter).
+    private func stripScrollView() -> NSScrollView? {
+        func find(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView,
+                document.frame.height >= PanelMetrics.cardSize
+            {
+                return scroll
+            }
+            for subview in view.subviews {
+                if let found = find(subview) { return found }
+            }
+            return nil
+        }
+        return panel.contentView.flatMap(find)
+    }
+
+    /// Reads the real clip-view offset, so wheel scrolling (which bypasses SwiftUI bindings) is kept too.
+    private func captureScrollPosition(in rows: [Clip]) -> PanelScrollPosition {
+        guard state.query.isEmpty, !state.suggesting else { return PanelScrollPosition() }
+        guard !rows.isEmpty, let scrollView = stripScrollView(),
+            let document = scrollView.documentView, document.frame.width > 0
+        else { return state.scrollPosition }
+        let x = scrollView.contentView.bounds.origin.x
+        guard x > 0 else { return PanelScrollPosition() }
+        let raw = (x - PanelMetrics.stripPadding) / PanelMetrics.cardStep
+        let index = min(max(Int(floor(raw)), 0), rows.count - 1)
+        let lead = PanelMetrics.stripPadding + CGFloat(index) * PanelMetrics.cardStep
+        return PanelScrollPosition(anchor: rows[index].id, offset: x - lead)
+    }
+
+    private func restoreScrollPositionWhenReady(attempts: Int = 20) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.state.isVisible else { return }
+            guard let scrollView = self.stripScrollView(), let document = scrollView.documentView else {
+                self.retryRestoreScroll(attempts: attempts)
+                return
+            }
+            let rows = self.state.visibleClips(self.store)
+            guard !rows.isEmpty else { return }
+            let position = self.state.scrollPosition
+            if position.anchor != nil,
+                document.frame.width <= scrollView.contentView.bounds.width,
+                attempts > 0
+            {
+                // A lazy stack may not have reported its full width yet.
+                self.retryRestoreScroll(attempts: attempts)
+                return
+            }
+            self.applyScrollPosition(position, rows: rows, scrollView: scrollView)
+        }
+    }
+
+    private func retryRestoreScroll(attempts: Int) {
+        guard attempts > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            self?.restoreScrollPositionWhenReady(attempts: attempts - 1)
+        }
+    }
+
+    private func applyScrollPosition(
+        _ position: PanelScrollPosition, rows: [Clip], scrollView: NSScrollView
+    ) {
+        let offset: CGFloat
+        if let anchor = position.anchor, let index = rows.firstIndex(where: { $0.id == anchor }) {
+            offset = max(
+                0,
+                PanelMetrics.stripPadding + CGFloat(index) * PanelMetrics.cardStep + position.offset)
+        } else {
+            offset = 0
+        }
+        let clipView = scrollView.contentView
+        var bounds = clipView.bounds
+        bounds.origin.x = offset
+        clipView.scroll(to: clipView.constrainBoundsRect(bounds).origin)
+        scrollView.reflectScrolledClipView(clipView)
     }
 
     /// History tab, then pinboards in order; stops at the ends.
