@@ -2,6 +2,14 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shared geometry of the horizontal card strip; scroll offsets are computed from it.
+enum PanelMetrics {
+    static let cardSize: CGFloat = 232
+    static let cardSpacing: CGFloat = 24
+    static let stripPadding: CGFloat = 24
+    static let cardStep = cardSize + cardSpacing
+}
+
 struct PanelView: View {
     let store: ClipStore
     let shortcuts: ShortcutStore
@@ -14,7 +22,6 @@ struct PanelView: View {
     let onSettings: () -> Void
     @FocusState private var focus: Field?
     @State private var orbMagnet = OrbMagnet()
-    @State private var leadingClip: UUID?
     @State private var tabsWidth: CGFloat = 0
     @State private var boardName = ""
     @State private var dropTarget: UUID?
@@ -55,7 +62,6 @@ struct PanelView: View {
         .onChange(of: state.isVisible) { _, visible in
             if !visible {
                 orbMagnet.track(nil)
-                leadingClip = nil
                 commitBoardName()
             }
         }
@@ -122,7 +128,7 @@ struct PanelView: View {
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal) {
-                            LazyHStack(spacing: 24) {
+                            LazyHStack(spacing: PanelMetrics.cardSpacing) {
                                 ForEach(ClipSlots(rows: clips)) { slot in
                                     ClipSlotView(store: store, rows: clips, index: slot.index) { clip, image, size in
                                         card(clip, index: slot.index, selected: selected.contains(slot.id),
@@ -133,23 +139,19 @@ struct PanelView: View {
                                 }
                             }
                             .scrollTargetLayout()
-                            .padding(.horizontal, 24)
+                            .padding(.horizontal, PanelMetrics.stripPadding)
                             .id(Self.stripStart)  // scrolling to the whole strip keeps its leading padding
                         }
-                        .scrollPosition(id: $leadingClip)
                         .allowsHitTesting(!pending)
                         .scrollIndicators(.never)
                         .onChange(of: displayedQuery) { _, _ in
                             proxy.scrollTo(Self.stripStart, anchor: .leading)
                         }
                         .onChange(of: state.cursor) { _, id in
-                            guard let id, clips.contains(where: { $0.id == id }) else { return }
-                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                                proxy.scrollTo(id, anchor: .center)
-                            }
+                            scrollToCursor(id, using: proxy, clips: clips)
                         }
-                        .onChange(of: state.shownAt) { _, _ in
-                            proxy.scrollTo(Self.stripStart, anchor: .leading)
+                        .onChange(of: state.cursorScrollRequest) { _, _ in
+                            scrollToCursor(state.cursor, using: proxy, clips: clips)
                         }
                         .onChange(of: state.tabbedToCards) { _, onCards in
                             if onCards { proxy.scrollTo(Self.stripStart, anchor: .leading) }
@@ -179,6 +181,13 @@ struct PanelView: View {
             } else if focus == .boardName {
                 focus = .search
             }
+        }
+    }
+
+    private func scrollToCursor(_ id: UUID?, using proxy: ScrollViewProxy, clips: [Clip]) {
+        guard let id, clips.contains(where: { $0.id == id }) else { return }
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
+            proxy.scrollTo(id, anchor: .center)
         }
     }
 
@@ -673,7 +682,7 @@ private struct ClipSlotView<Content: View>: View {
                     .overlay { if failed { Text("Не удалось загрузить") } }
             }
         }
-        .frame(width: 232, height: 232)
+        .frame(width: PanelMetrics.cardSize, height: PanelMetrics.cardSize)
         .task(id: row.isDeferred ? row.id : nil) {
             failed = false
             do {
@@ -721,6 +730,10 @@ struct CardView: View {
     @FocusState private var titleFocused: Bool
 
     private static let radius: CGFloat = 18
+    private static let headerHeight: CGFloat = 52
+    private static let iconInset: CGFloat = 1  // same inset on the top, trailing and bottom edges
+    private static let iconSize = headerHeight - iconInset * 2
+    private static let iconTextClearance: CGFloat = 51
     private static let relative: RelativeDateTimeFormatter = {
         let f = RelativeDateTimeFormatter()
         f.unitsStyle = .full
@@ -745,7 +758,7 @@ struct CardView: View {
             .background(
                 swatch.map { Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue) } ?? .clear)
         }
-        .frame(width: 232, height: 232)
+        .frame(width: PanelMetrics.cardSize, height: PanelMetrics.cardSize)
         .background(Color(nsColor: .textBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         .overlay {
@@ -768,7 +781,7 @@ struct CardView: View {
                 red: Double(surface.red), green: Double(surface.green), blue: Double(surface.blue)))
     }
 
-    /// App-colored strip; the icon is oversized and pushed into the corner so the card's rounding crops it.
+    /// App-colored strip with the app icon inset evenly from the top, trailing and bottom edges.
     private func header(_ app: (icon: NSImage?, color: Color)) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             if let draft = titleDraft {
@@ -778,12 +791,12 @@ struct CardView: View {
                     .focused($titleFocused)
                     .onSubmit(onCommitTitle)
                     .onAppear { titleFocused = true }
-                    .padding(.trailing, 56)  // keep clear of the app icon in the corner
+                    .padding(.trailing, Self.iconTextClearance)  // keep clear of the app icon
             } else {
                 Text(clip.title ?? Self.defaultTitle(clip))
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
-                    .padding(.trailing, 56)
+                    .padding(.trailing, Self.iconTextClearance)
             }
             Text(Self.relative.localizedString(for: clip.date, relativeTo: now))
                 .font(.system(size: 11.5))
@@ -791,13 +804,15 @@ struct CardView: View {
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Self.headerHeight, maxHeight: Self.headerHeight, alignment: .leading)
         .background(app.color)
         .overlay(alignment: .topTrailing) {
             if let icon = app.icon {
                 Image(nsImage: icon).resizable()
-                    .frame(width: 64, height: 64)
-                    .offset(x: 8, y: -5)
+                    .frame(width: Self.iconSize, height: Self.iconSize)
+                    .padding(.top, Self.iconInset)
+                    .padding(.trailing, Self.iconInset)
+                    .padding(.bottom, Self.iconInset)
             }
         }
         .clipped()
